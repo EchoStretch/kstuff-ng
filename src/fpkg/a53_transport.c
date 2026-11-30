@@ -2693,7 +2693,8 @@ static int read_worker_deci_result(uint64_t buffer, uint32_t request_size,
                               &view) != 0 ||
         find_response_command(raw, &view, 0, SDBGP_RES_GET_BACKTRACE,
                               &response_off, &response) != 0 ||
-        response.self_size != 0x28U || response.total_size != 0x28U ||
+        /* Relax the check: only self_size is fixed. */
+        response.self_size != 0x28U || response.total_size < 0x28U ||
         response.packet_no != 0 || response.flags != 0)
         return -1;
     struct fpkg_bootstrap_deci_result deci;
@@ -2723,6 +2724,19 @@ static int msgbuf_invoke_backtrace_on_core(
         NULL, 0, 0, 0, 1, !core1);
     const int decoded = read_worker_deci_result(
         buffer, request_size, nonce, out);
+    /* Extra read of the response mailbox (stability workaround; no parse, no
+     * log).  On retail 12.60 the install is markedly more reliable when the
+     * SDBGP response buffer is read a second time after the invoke.  Possible
+     * explanations, none confirmed: (a) re-reading forces the host to take a
+     * coherent copy of the response (D-cache); (b) it consumes a stale
+     * response state that would otherwise disturb the next operation.  The
+     * read is otherwise unused.  A settle delay was tested separately and
+     * ruled out. */
+    {
+        uint8_t draw[SDBGP_SCAN_SIZE];
+        if (buffer)
+            (void)kernel_copyout(buffer, draw, sizeof(draw));
+    }
     free(packet);
     if (sent == 0 && decoded == 0)
         return 0;
