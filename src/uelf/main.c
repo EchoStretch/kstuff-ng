@@ -16,6 +16,7 @@
 #include "npdrm.h"
 #include "shared_area.h"
 #include "fpkg_resume_worker.h"
+#include "sud.h"
 
 int have_error_code;
 int intno;
@@ -82,10 +83,13 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
             regs[RAX] = err;
             regs[RSP] += sizeof(uint64_t);
             regs[RIP] = (uint64_t)syscall_after;
+            RETURN_HANDLE_SYSCALL();
         }
-
-        RETURN_HANDLE_SYSCALL();
     }
+    if(allow_kekcall && try_dispatch_syscall_user(regs))
+        RETURN_HANDLE_SYSCALL();
+    if(IS(exit) || IS(thr_exit) || IS(execve))
+        sud_clear_thread(regs[RDI]);
 #ifndef FREEBSD
     if(IS(mprotect) || IS_FPKG(mdbg_call))
     {
@@ -342,9 +346,12 @@ void handle(uint64_t* regs)
     }
     else if(intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
     {
-        int sysno = kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
+        uint32_t sysno = (uint32_t)kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
         uint64_t proc = kpeek64(regs[RDI]+td_proc);
         uint64_t proc_sysent = kpeek64(proc + (uint64_t)p_sysent);
+        uint32_t sv_size = (uint32_t)kpeek64(proc_sysent);
+        if(sysno >= sv_size)
+            sysno = 0;
         int is_ps4 = (proc_sysent == (uint64_t)sysentvec_ps4);
         regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + sysno * sizeof(struct sysent);
         regs[RIP] = kpeek64(regs[RAX] + __builtin_offsetof(struct sysent, sy_call));

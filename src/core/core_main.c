@@ -1863,28 +1863,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\napplying kdata patches... ", (uintptr_t)31);
 
 #ifdef USE_INT3_SYSCALL_HOOK
-    static const int syscalls_to_hook_for_ps4[] = {
-        SYS_execve,
-        SYS_dynlib_load_prx,
-        SYS_get_self_auth_info,
-        SYS_get_sdk_compiled_version,
-        SYS_getppid,
-        SYS_mprotect
-    };
-    static const int num_syscalls_to_hook_for_ps4 = sizeof(syscalls_to_hook_for_ps4) / sizeof(syscalls_to_hook_for_ps4[0]);
-
-    static const int syscalls_to_hook_for_ps5[] = {
-        SYS_execve,
-        SYS_dynlib_load_prx,
-        SYS_get_self_auth_info,
-        SYS_get_sdk_compiled_version,
-        SYS_get_fpkg_sdk_compiled_version,
-        SYS_getppid,
-        SYS_mprotect,
-        SYS_mdbg_call
-    };
-    static const int num_syscalls_to_hook_for_ps5 = sizeof(syscalls_to_hook_for_ps5) / sizeof(syscalls_to_hook_for_ps5[0]);
-
     // Package mount interception is scoped to ShellCore. The four public
     // sceFs*GamePkg/sceFs*PprPkg wrappers further gate the individual calls.
     // ioctl is likewise only used by ShellCore's npdrm hook.
@@ -1910,16 +1888,20 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size);
     copyout(ps5_sv_table, offsets.sysents, ps5_sv_table_size);
     
-    for (int i = 0; i < num_syscalls_to_hook_for_ps4; i++)
+    int ps4_sv_count = (int)kread8(offsets.sysentvec_ps4);
+    int ps5_sv_count = (int)kread8(offsets.sysentvec);
+    for (int i = 0; i < ps4_sv_count; i++)
     {
-        int syscall = syscalls_to_hook_for_ps4[i];
-        *((uint64_t*)(ps4_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
+        uint64_t *sy_call = (uint64_t*)(ps4_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
+        if (*sy_call)
+            *sy_call = offsets.syscall_cfi_table_jmp_int3;
     }
 
-    for (int i = 0; i < num_syscalls_to_hook_for_ps5; i++)
+    for (int i = 0; i < ps5_sv_count; i++)
     {
-        int syscall = syscalls_to_hook_for_ps5[i];
-        *((uint64_t*)(ps5_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
+        uint64_t *sy_call = (uint64_t*)(ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
+        if (*sy_call)
+            *sy_call = offsets.syscall_cfi_table_jmp_int3;
     }
 
     memcpy(shellcore_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
