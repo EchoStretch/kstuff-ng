@@ -54,14 +54,7 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
 #ifdef FREEBSD
 #define IS_PS4(which) 0
 #else
-    #define IS_PS4(which) (sysent == (uint64_t)&sysents_ps4[SYS_##which])
-    if(IS_FPKG(ioctl) || IS_PS4(ioctl))
-    {
-        METRIC_INC(syscall_ioctl_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
-        handle_ioctl_syscall(regs);
-        RETURN_HANDLE_SYSCALL();
-    }
+#define IS_PS4(which) (sysent == (uint64_t)&sysents_ps4[SYS_##which])
 #endif
 #define IS(which) (IS_FPKG(which) || IS_PS4(which))
     if(allow_kekcall && IS_FPKG(getppid))
@@ -91,6 +84,13 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     if(IS(exit) || IS(thr_exit) || IS(execve))
         sud_clear_thread(regs[RDI]);
 #ifndef FREEBSD
+    if(IS_FPKG(ioctl) || IS_PS4(ioctl))
+    {
+        METRIC_INC(syscall_ioctl_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
+        handle_ioctl_syscall(regs);
+        RETURN_HANDLE_SYSCALL();
+    }
     if(IS(mprotect) || IS_FPKG(mdbg_call))
     {
         METRIC_INC(syscall_fix_dispatches);
