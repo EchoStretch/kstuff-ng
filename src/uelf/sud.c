@@ -17,16 +17,38 @@ enum {
     SUD_USER_VA_MIN         = 0x10000ull,
     SUD_EJUSTRETURN         = -2,
     SUD_PS5_R10_SENTINEL    = 0x515ca11ull,
-    SUD_DYNLIB_ALLOW_OFF    = 0x14c,
+    SUD_PROC_DYNLIB_OFF     = 0x3e8,
 };
 
-/* Offset of proc->p_dynlib per firmware. Extend as additional firmwares are verified. */
-static inline uint64_t sud_p_dynlib_offset(uint64_t fw)
+/* Kernel images assign proc+0x3e8 and check this field when deciding whether
+ * to accept a syscall outside the usual entry point.  The field moved twice;
+ * keep the supported firmware list explicit so unknown layouts fail closed. */
+static inline uint64_t sud_dynlib_allow_offset(uint64_t fw)
 {
     switch(fw)
     {
-    case 0x1360:
-        return 0x3e8;
+    case 0x100: case 0x101: case 0x102: case 0x112: case 0x114:
+    case 0x200: case 0x220: case 0x225: case 0x226: case 0x230:
+    case 0x250: case 0x270:
+    case 0x300: case 0x310: case 0x320: case 0x321:
+    case 0x400: case 0x402: case 0x403: case 0x450: case 0x451:
+    case 0x500: case 0x502: case 0x510: case 0x550:
+    case 0x600: case 0x602: case 0x650:
+    case 0x700: case 0x701:
+        return 0x124;
+    case 0x720: case 0x740: case 0x760: case 0x761:
+        return 0x12c;
+    case 0x800: case 0x820: case 0x840: case 0x860:
+    case 0x900: case 0x905: case 0x920:
+    case 0x940: case 0x960:
+    case 0x1000: case 0x1001: case 0x1020: case 0x1040: case 0x1060:
+    case 0x1100: case 0x1120: case 0x1140: case 0x1160:
+    case 0x1200: case 0x1202: case 0x1220: case 0x1240:
+    case 0x1260: case 0x1270:
+    case 0x1300: case 0x1320: case 0x1340: case 0x1342:
+    case 0x1360: case 0x1400: case 0x1410:
+    case 0x1420: case 0x1422: case 0x1423:
+        return 0x14c;
     default:
         return 0;
     }
@@ -93,14 +115,18 @@ int sud_query_thread(uint64_t td)
     int have_pid = sud_resolve_pid(proc, &pid);
     int active = 0;
     sud_lock();
+    uint64_t current_sv = 0;
+    int have_sv = proc && !kpeek64_checked(proc + (uint64_t)p_sysent,
+                                            &current_sv);
     for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            if(have_pid && shared_area.sud_slots[i].proc == proc
+            if(have_pid && have_sv && current_sv == shared_area.sud_sysentvec
+            && shared_area.sud_slots[i].proc == proc
             && shared_area.sud_slots[i].pid == pid)
                 active = 1;
-            else
+            else if(have_pid && have_sv)
                 sud_clear_slot_locked(i);
             break;
         }
@@ -127,8 +153,8 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
     if(selector && !is_valid_user_addr(selector))
         return EINVAL;
 
-    uint64_t dynlib_off = sud_p_dynlib_offset(FWVER);
-    if(!dynlib_off)
+    uint64_t allow_off = sud_dynlib_allow_offset(FWVER);
+    if(!allow_off)
         return ENOSYS;
 
     uint64_t proc = sud_resolve_proc(td);
@@ -137,30 +163,34 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         return EFAULT;
 
     uint64_t p_dynlib = 0;
-    if(kpeek64_checked(proc + dynlib_off, &p_dynlib) || !p_dynlib)
+    if(kpeek64_checked(proc + SUD_PROC_DYNLIB_OFF, &p_dynlib) || !p_dynlib)
         return EFAULT;
 
-    /* Validate sysentvec before reserving a slot: refuse non-default
-     * sysentvecs (e.g. PS4 processes or ShellCore). */
     uint64_t sud_sv = __atomic_load_n(&shared_area.sud_sysentvec, __ATOMIC_RELAXED);
-    int need_sv_switch = 0;
-    if(sud_sv)
-    {
-        uint64_t cur_sv = 0;
-        if(kpeek64_checked(proc + (uint64_t)p_sysent, &cur_sv))
-            return EFAULT;
-        if(cur_sv != sud_sv)
-        {
-            if(cur_sv != (uint64_t)sysentvec)
-                return EPERM;
-            need_sv_switch = 1;
-        }
-    }
+    if(!sud_sv)
+        return ENOSYS;
 
     uint64_t allow_end = allow_start + allow_len;
     int err = ENOMEM;
 
     sud_lock();
+    /* Serialize registration and the process-wide pointer change.  In
+     * particular, another thread must not observe a published sysentvec
+     * before its SUD slot is ready. */
+    uint64_t cur_sv = 0;
+    uint32_t native_before = 0;
+    if(kpeek64_checked(proc + (uint64_t)p_sysent, &cur_sv)
+    || copy_u32_from_kernel(&native_before, p_dynlib + allow_off))
+    {
+        err = EFAULT;
+        goto out;
+    }
+    if(cur_sv != sud_sv && cur_sv != (uint64_t)sysentvec)
+    {
+        err = EPERM;
+        goto out;
+    }
+
     size_t free_idx = SHARED_SUD_SLOTS;
     size_t match_idx = SHARED_SUD_SLOTS;
     for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
@@ -169,7 +199,16 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         {
             if(shared_area.sud_slots[i].td == td)
             {
-                match_idx = i;
+                /* An exec or a reused thread address can leave an old slot
+                 * behind.  Reuse it only for the same live process image. */
+                if(shared_area.sud_slots[i].proc == proc
+                && shared_area.sud_slots[i].pid == pid && cur_sv == sud_sv)
+                    match_idx = i;
+                else
+                {
+                    sud_clear_slot_locked(i);
+                    free_idx = i;
+                }
                 break;
             }
         }
@@ -188,11 +227,14 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
             if(shared_area.sud_slots[i].active)
             {
                 uint64_t live_proc = 0;
+                uint64_t live_sv = 0;
                 uint32_t live_pid = 0;
                 if(kpeek64_checked(shared_area.sud_slots[i].td + td_proc, &live_proc)
                 || live_proc != shared_area.sud_slots[i].proc
                 || !sud_resolve_pid(live_proc, &live_pid)
-                || live_pid != shared_area.sud_slots[i].pid)
+                || live_pid != shared_area.sud_slots[i].pid
+                || kpeek64_checked(live_proc + (uint64_t)p_sysent, &live_sv)
+                || live_sv != sud_sv)
                 {
                     sud_clear_slot_locked(i);
                     if(free_idx == SHARED_SUD_SLOTS)
@@ -205,6 +247,7 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
     size_t idx = (match_idx < SHARED_SUD_SLOTS) ? match_idx : free_idx;
     if(idx < SHARED_SUD_SLOTS)
     {
+        struct kstuff_sud_slot old_slot = shared_area.sud_slots[idx];
         int was_active = (shared_area.sud_slots[idx].active != 0);
         shared_area.sud_slots[idx].td = td;
         shared_area.sud_slots[idx].proc = proc;
@@ -216,28 +259,33 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         shared_area.sud_slots[idx].active = 1;
         if(!was_active)
             __atomic_fetch_add(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
-        err = 0;
+
+        /* Keep the slot live while the process-wide fields are changing.
+         * If either write fails, restore the original state before dropping
+         * the slot.  If rollback itself fails, retain the slot so the
+         * process cannot have an all-hooked table without a handler. */
+        if((cur_sv != sud_sv
+            && copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
+        || copy_u32_to_kernel(p_dynlib + allow_off, 1))
+        {
+            int restored = !copy_u64_to_kernel(proc + (uint64_t)p_sysent, cur_sv);
+            restored &= !copy_u32_to_kernel(p_dynlib + allow_off,
+                                            native_before);
+            if(restored)
+            {
+                if(was_active)
+                    shared_area.sud_slots[idx] = old_slot;
+                else
+                    sud_clear_slot_locked(idx);
+            }
+            err = EFAULT;
+        }
+        else
+            err = 0;
     }
+out:
     sud_unlock();
-
-    if(err)
-        return err;
-
-    /* Switch this process alone to the all-hooked SUD sysentvec and unlock
-     * syscalls from outside libkernel (p_dynlib + 0x14c) only after the slot
-     * is safely reserved. */
-    if(need_sv_switch && copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
-    {
-        sud_clear_thread(td);
-        return EFAULT;
-    }
-    if(copy_u32_to_kernel(p_dynlib + SUD_DYNLIB_ALLOW_OFF, 1))
-    {
-        sud_clear_thread(td);
-        return EFAULT;
-    }
-
-    return 0;
+    return err;
 }
 
 void sud_clear_thread(uint64_t td)
@@ -281,36 +329,32 @@ void sud_clear_proc(uint64_t td)
     sud_unlock();
 }
 
+/* A registered foreign syscall must never fall through to a native PS5
+ * syscall when its selector or user stack is inaccessible. */
+static inline int sud_reject_syscall(uint64_t* regs)
+{
+    regs[RAX] = EFAULT;
+    regs[RSP] += sizeof(uint64_t);
+    regs[RIP] = (uint64_t)syscall_after;
+    return 1;
+}
+
 int try_dispatch_syscall_user(uint64_t* regs)
 {
     if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
         return 0;
 
-    uint64_t td = sud_resolve_td(regs[RDI]);
-    uint64_t cur_proc = sud_resolve_proc(td);
-    uint32_t cur_pid = 0;
-    if(!cur_proc || !sud_resolve_pid(cur_proc, &cur_pid))
-        return 0;
-
+    /* The syscall trap already supplies the current thread in RDI. */
+    uint64_t td = regs[RDI];
     struct kstuff_sud_slot slot;
     int found = 0;
-
     sud_lock();
     for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            if(shared_area.sud_slots[i].proc == cur_proc
-            && shared_area.sud_slots[i].pid == cur_pid)
-            {
-                slot = shared_area.sud_slots[i];
-                found = 1;
-            }
-            else
-            {
-                /* Stale slot from a recycled td/proc UMA allocation; reclaim it. */
-                sud_clear_slot_locked(i);
-            }
+            slot = shared_area.sud_slots[i];
+            found = 1;
             break;
         }
     }
@@ -319,13 +363,36 @@ int try_dispatch_syscall_user(uint64_t* regs)
     if(!found)
         return 0;
 
+    /* Only a registered thread needs kernel process reads.  Errors in an
+     * unrelated process must not turn its ordinary syscalls into EFAULT. */
+    uint64_t cur_proc = sud_resolve_proc(td);
+    uint32_t cur_pid = 0;
+    if(!cur_proc || !sud_resolve_pid(cur_proc, &cur_pid))
+        return sud_reject_syscall(regs);
+    if(slot.proc != cur_proc || slot.pid != cur_pid)
+    {
+        /* The td address was recycled after the registered thread exited. */
+        sud_clear_thread(td);
+        return 0;
+    }
+
+    uint64_t current_sv = 0;
+    if(kpeek64_checked(cur_proc + (uint64_t)p_sysent, &current_sv))
+        return sud_reject_syscall(regs);
+    if(current_sv != shared_area.sud_sysentvec)
+    {
+        /* A successful exec installed the new image's native sysentvec. */
+        sud_clear_thread(td);
+        return 0;
+    }
+
     uint64_t frame = 0;
     if(kpeek64_checked(td + td_frame, &frame))
-        return 0;
+        return sud_reject_syscall(regs);
 
     uint64_t tf_rip = 0;
     if(copy_u64_from_kernel(&tf_rip, frame + iret_rip))
-        return 0;
+        return sud_reject_syscall(regs);
 
     if(tf_rip >= slot.allow_start && tf_rip < slot.allow_end)
         return 0;
@@ -342,17 +409,17 @@ int try_dispatch_syscall_user(uint64_t* regs)
     {
         uint8_t sel = 0;
         if(copy_from_kernel(&sel, slot.selector, sizeof(sel)))
-            return 0;
+            return sud_reject_syscall(regs);
         if(sel == 0)
             return 0;
     }
 
     struct kstuff_sud_context ctx;
     if(copy_from_kernel(&ctx, frame, 15 * sizeof(uint64_t)))
-        return 0;
+        return sud_reject_syscall(regs);
     if(copy_u64_from_kernel(&ctx.rflags, frame + iret_eflags)
     || copy_u64_from_kernel(&ctx.rsp, frame + iret_rsp))
-        return 0;
+        return sud_reject_syscall(regs);
     ctx.rip = tf_rip;
 
     /* PS5 fast_syscall moves userland R10 (4th syscall arg) into tf_rcx and
@@ -361,28 +428,35 @@ int try_dispatch_syscall_user(uint64_t* regs)
         ctx.r10 = ctx.rcx;
 
     if(!is_valid_user_addr(ctx.rsp))
-        return 0;
+        return sud_reject_syscall(regs);
 
     uint64_t ctx_addr = (ctx.rsp - 128 - sizeof(ctx)) & ~0xfull;
     uint64_t entry_rsp = ctx_addr - sizeof(uint64_t);
     if(entry_rsp < SUD_USER_VA_MIN || entry_rsp >= ctx.rsp)
-        return 0;
+        return sud_reject_syscall(regs);
 
     uint64_t p_pcb_flags = 0;
     uint32_t pcb_flags_val = 0;
     if(get_current_pcb_flags_ptr_checked(&p_pcb_flags)
     || copy_u32_from_kernel(&pcb_flags_val, p_pcb_flags))
-        return 0;
+        return sud_reject_syscall(regs);
 
     if(copy_to_kernel(ctx_addr, &ctx, sizeof(ctx))
     || copy_to_kernel(entry_rsp, &tf_rip, sizeof(tf_rip)))
-        return 0;
+        return sud_reject_syscall(regs);
 
+    if(copy_u32_to_kernel(p_pcb_flags, pcb_flags_val | PCB_FULL_IRET))
+        return sud_reject_syscall(regs);
     if(copy_u64_to_kernel(frame + iret_rdi, ctx_addr)
-    || copy_u64_to_kernel(frame + iret_rip, slot.handler)
     || copy_u64_to_kernel(frame + iret_rsp, entry_rsp)
-    || copy_u32_to_kernel(p_pcb_flags, pcb_flags_val | PCB_FULL_IRET))
-        return 0;
+    || copy_u64_to_kernel(frame + iret_rip, slot.handler))
+    {
+        (void)copy_u64_to_kernel(frame + iret_rdi, ctx.rdi);
+        (void)copy_u64_to_kernel(frame + iret_rsp, ctx.rsp);
+        (void)copy_u64_to_kernel(frame + iret_rip, ctx.rip);
+        (void)copy_u32_to_kernel(p_pcb_flags, pcb_flags_val);
+        return sud_reject_syscall(regs);
+    }
 
     regs[RAX] = (uint64_t)(int64_t)SUD_EJUSTRETURN;
     regs[RSP] += sizeof(uint64_t);

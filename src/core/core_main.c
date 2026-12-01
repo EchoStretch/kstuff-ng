@@ -1937,6 +1937,8 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t fake_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
     uint64_t fake_shellcore_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
     uint64_t fake_sud_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
+    if (!fake_sud_ps5_sv_table)
+        die();
 
     // this locks up if copied in 1 go
     for (int i = 0; i < ps4_sv_table_size; i += 0x1000)
@@ -1949,7 +1951,14 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         copyin(fake_shellcore_ps5_sv_table + i, shellcore_ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
 
     for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
-        copyin(fake_sud_ps5_sv_table + i, sud_ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
+    {
+        size_t chunk = (i + 0x1000 > ps5_sv_table_size)
+            ? (ps5_sv_table_size - i) : 0x1000;
+        if (copyin(fake_sud_ps5_sv_table + i, sud_ps5_sv_table + i, chunk)
+            != (ssize_t)chunk)
+            die();
+    }
+    munmap(sud_ps5_sv_table, ps5_sv_table_size);
 
     copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8);
     copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8);
@@ -1959,18 +1968,25 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     if (fake_shellcore_sysentvec == MAP_FAILED || fake_sud_sysentvec == MAP_FAILED)
         die();
 
-    copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500);
+    if (copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500) != 0x500)
+        die();
     memcpy(fake_sud_sysentvec, fake_shellcore_sysentvec, 0x500);
     *((uint64_t*)(fake_shellcore_sysentvec + sv_table)) = fake_shellcore_ps5_sv_table;
     *((uint64_t*)(fake_sud_sysentvec + sv_table)) = fake_sud_ps5_sv_table;
 
     uint64_t fake_sysentvec_for_shellcore = (uint64_t)kmalloc(0x500);
     uint64_t fake_sysentvec_for_sud = (uint64_t)kmalloc(0x500);
+    if (!fake_sysentvec_for_sud)
+        die();
     copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500);
-    copyin(fake_sysentvec_for_sud, fake_sud_sysentvec, 0x500);
+    if (copyin(fake_sysentvec_for_sud, fake_sud_sysentvec, 0x500) != 0x500)
+        die();
 
     uint64_t sud_sv_slot = (uint64_t)&((struct shared_area_layout*)shared_area_kernel)->sud_sysentvec;
-    copyin(sud_sv_slot, &fake_sysentvec_for_sud, sizeof(fake_sysentvec_for_sud));
+    if (copyin(sud_sv_slot, &fake_sysentvec_for_sud,
+               sizeof(fake_sysentvec_for_sud)) != sizeof(fake_sysentvec_for_sud))
+        die();
+    munmap(fake_sud_sysentvec, 0x500);
 
     int shellcore_pid = find_proc("SceShellCore");
     if (shellcore_pid <= 0)

@@ -21,12 +21,12 @@
  *   0       - success (or 0/1 in td_retval for KSTUFF_SUD_MODE_QUERY)
  *   EINVAL  - invalid mode, handler, allow range, or selector address
  *   EPERM   - process is not using the standard PS5 sysentvec (e.g. PS4 or ShellCore)
- *   ENOSYS  - SUD not supported on this firmware (currently verified on FW 13.60)
+ *   ENOSYS  - SUD not supported on this firmware
  *   ENOMEM  - all 128 SUD thread slots are currently occupied by live threads
  *   EFAULT  - kernel memory read/write failure
  *
  * Note: KSTUFF_SUD_MODE_OFF disables dispatch for the calling thread; the
- * process remains on the SUD sysentvec with p_dynlib + 0x14c unlocked until
+ * process remains on the SUD sysentvec with the dynlib syscall flag set until
  * process exit.
  */
 

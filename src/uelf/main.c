@@ -81,7 +81,10 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     }
     if(allow_kekcall && try_dispatch_syscall_user(regs))
         RETURN_HANDLE_SYSCALL();
-    if(IS(exit) || IS(execve))
+    /* A failed execve keeps the old image and its SUD registration.  A
+     * successful exec selects a fresh sysentvec; sud.c checks that pointer
+     * before using or recycling an old thread slot. */
+    if(IS(exit))
         sud_clear_proc(regs[RDI]);
     else if(IS(thr_exit))
         sud_clear_thread(regs[RDI]);
