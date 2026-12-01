@@ -456,7 +456,8 @@ struct shared_area_layout
         uint64_t allow_end;
         uint64_t selector;
         uint64_t handler;
-        uint64_t active;
+        uint32_t active;
+        uint32_t pid;
     } sud_slots[SHARED_SUD_SLOTS];
 #if KSTUFF_OBS
     struct kstuff_metrics metrics;

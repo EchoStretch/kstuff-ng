@@ -64,6 +64,24 @@ static inline uint64_t sud_resolve_proc(uint64_t td)
     return 0;
 }
 
+static inline int sud_resolve_pid(uint64_t proc, uint32_t *pid_out)
+{
+    uint32_t pid = 0;
+    if(!proc || copy_u32_from_kernel(&pid, proc + p_pid))
+        return 0;
+    *pid_out = pid;
+    return 1;
+}
+
+static inline void sud_clear_slot_locked(size_t i)
+{
+    shared_area.sud_slots[i].active = 0;
+    shared_area.sud_slots[i].pid = 0;
+    shared_area.sud_slots[i].td = 0;
+    shared_area.sud_slots[i].proc = 0;
+    __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+}
+
 int sud_query_thread(uint64_t td)
 {
     if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
@@ -71,14 +89,19 @@ int sud_query_thread(uint64_t td)
 
     td = sud_resolve_td(td);
     uint64_t proc = sud_resolve_proc(td);
+    uint32_t pid = 0;
+    int have_pid = sud_resolve_pid(proc, &pid);
     int active = 0;
     sud_lock();
     for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            if(proc && shared_area.sud_slots[i].proc == proc)
+            if(have_pid && shared_area.sud_slots[i].proc == proc
+            && shared_area.sud_slots[i].pid == pid)
                 active = 1;
+            else
+                sud_clear_slot_locked(i);
             break;
         }
     }
@@ -109,17 +132,18 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         return ENOSYS;
 
     uint64_t proc = sud_resolve_proc(td);
-    if(!proc)
+    uint32_t pid = 0;
+    if(!proc || !sud_resolve_pid(proc, &pid))
         return EFAULT;
 
     uint64_t p_dynlib = 0;
     if(kpeek64_checked(proc + dynlib_off, &p_dynlib) || !p_dynlib)
         return EFAULT;
 
-    /* Switch this process alone to the all-hooked SUD sysentvec so non-SUD
-     * processes keep the minimal syscall hook list with zero extra overhead.
-     * Refuse non-default sysentvecs (e.g. PS4 processes or ShellCore). */
+    /* Validate sysentvec before reserving a slot: refuse non-default
+     * sysentvecs (e.g. PS4 processes or ShellCore). */
     uint64_t sud_sv = __atomic_load_n(&shared_area.sud_sysentvec, __ATOMIC_RELAXED);
+    int need_sv_switch = 0;
     if(sud_sv)
     {
         uint64_t cur_sv = 0;
@@ -129,15 +153,9 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         {
             if(cur_sv != (uint64_t)sysentvec)
                 return EPERM;
-            if(copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
-                return EFAULT;
+            need_sv_switch = 1;
         }
     }
-
-    /* Allow syscalls from outside libkernel for this process (amd64_syscall
-     * checks *(uint32_t*)(proc->p_dynlib + 0x14c) != 0 before rejecting). */
-    if(copy_u32_to_kernel(p_dynlib + SUD_DYNLIB_ALLOW_OFF, 1))
-        return EFAULT;
 
     uint64_t allow_end = allow_start + allow_len;
     int err = ENOMEM;
@@ -161,8 +179,8 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         }
     }
 
-    /* If the table is full, sweep stale slots whose thread pointer was
-     * freed/recycled after a signal kill or forced close (e.g. PS button). */
+    /* If the table is full, sweep stale slots whose thread/proc pointer was
+     * freed or recycled by UMA after a signal kill or forced close (PS button). */
     if(match_idx == SHARED_SUD_SLOTS && free_idx == SHARED_SUD_SLOTS)
     {
         for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
@@ -170,13 +188,13 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
             if(shared_area.sud_slots[i].active)
             {
                 uint64_t live_proc = 0;
+                uint32_t live_pid = 0;
                 if(kpeek64_checked(shared_area.sud_slots[i].td + td_proc, &live_proc)
-                || live_proc != shared_area.sud_slots[i].proc)
+                || live_proc != shared_area.sud_slots[i].proc
+                || !sud_resolve_pid(live_proc, &live_pid)
+                || live_pid != shared_area.sud_slots[i].pid)
                 {
-                    shared_area.sud_slots[i].active = 0;
-                    shared_area.sud_slots[i].td = 0;
-                    shared_area.sud_slots[i].proc = 0;
-                    __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+                    sud_clear_slot_locked(i);
                     if(free_idx == SHARED_SUD_SLOTS)
                         free_idx = i;
                 }
@@ -190,6 +208,7 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         int was_active = (shared_area.sud_slots[idx].active != 0);
         shared_area.sud_slots[idx].td = td;
         shared_area.sud_slots[idx].proc = proc;
+        shared_area.sud_slots[idx].pid = pid;
         shared_area.sud_slots[idx].allow_start = allow_start;
         shared_area.sud_slots[idx].allow_end = allow_end;
         shared_area.sud_slots[idx].selector = selector;
@@ -201,7 +220,24 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
     }
     sud_unlock();
 
-    return err;
+    if(err)
+        return err;
+
+    /* Switch this process alone to the all-hooked SUD sysentvec and unlock
+     * syscalls from outside libkernel (p_dynlib + 0x14c) only after the slot
+     * is safely reserved. */
+    if(need_sv_switch && copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
+    {
+        sud_clear_thread(td);
+        return EFAULT;
+    }
+    if(copy_u32_to_kernel(p_dynlib + SUD_DYNLIB_ALLOW_OFF, 1))
+    {
+        sud_clear_thread(td);
+        return EFAULT;
+    }
+
+    return 0;
 }
 
 void sud_clear_thread(uint64_t td)
@@ -215,10 +251,7 @@ void sud_clear_thread(uint64_t td)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            shared_area.sud_slots[i].active = 0;
-            shared_area.sud_slots[i].td = 0;
-            shared_area.sud_slots[i].proc = 0;
-            __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+            sud_clear_slot_locked(i);
             break;
         }
     }
@@ -232,17 +265,17 @@ void sud_clear_proc(uint64_t td)
 
     td = sud_resolve_td(td);
     uint64_t proc = sud_resolve_proc(td);
+    uint32_t pid = 0;
+    int have_pid = sud_resolve_pid(proc, &pid);
     sud_lock();
     for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
     {
         if(shared_area.sud_slots[i].active
         && (shared_area.sud_slots[i].td == td
-            || (proc && shared_area.sud_slots[i].proc == proc)))
+            || (proc && shared_area.sud_slots[i].proc == proc
+                && (!have_pid || shared_area.sud_slots[i].pid == pid))))
         {
-            shared_area.sud_slots[i].active = 0;
-            shared_area.sud_slots[i].td = 0;
-            shared_area.sud_slots[i].proc = 0;
-            __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+            sud_clear_slot_locked(i);
         }
     }
     sud_unlock();
@@ -255,7 +288,8 @@ int try_dispatch_syscall_user(uint64_t* regs)
 
     uint64_t td = sud_resolve_td(regs[RDI]);
     uint64_t cur_proc = sud_resolve_proc(td);
-    if(!cur_proc)
+    uint32_t cur_pid = 0;
+    if(!cur_proc || !sud_resolve_pid(cur_proc, &cur_pid))
         return 0;
 
     struct kstuff_sud_slot slot;
@@ -266,18 +300,16 @@ int try_dispatch_syscall_user(uint64_t* regs)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            if(shared_area.sud_slots[i].proc == cur_proc)
+            if(shared_area.sud_slots[i].proc == cur_proc
+            && shared_area.sud_slots[i].pid == cur_pid)
             {
                 slot = shared_area.sud_slots[i];
                 found = 1;
             }
             else
             {
-                /* Stale slot from a recycled thread pointer; reclaim it. */
-                shared_area.sud_slots[i].active = 0;
-                shared_area.sud_slots[i].td = 0;
-                shared_area.sud_slots[i].proc = 0;
-                __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+                /* Stale slot from a recycled td/proc UMA allocation; reclaim it. */
+                sud_clear_slot_locked(i);
             }
             break;
         }
