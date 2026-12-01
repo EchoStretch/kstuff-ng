@@ -10,6 +10,7 @@
 
 extern char syscall_after[];
 extern char p_sysent[];
+extern char sysentvec[];
 
 enum {
     SUD_USER_VA_LIMIT       = 0x0000800000000000ull,
@@ -116,7 +117,8 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         return EFAULT;
 
     /* Switch this process alone to the all-hooked SUD sysentvec so non-SUD
-     * processes keep the minimal syscall hook list with zero extra overhead. */
+     * processes keep the minimal syscall hook list with zero extra overhead.
+     * Refuse non-default sysentvecs (e.g. PS4 processes or ShellCore). */
     uint64_t sud_sv = __atomic_load_n(&shared_area.sud_sysentvec, __ATOMIC_RELAXED);
     if(sud_sv)
     {
@@ -125,6 +127,8 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
             return EFAULT;
         if(cur_sv != sud_sv)
         {
+            if(cur_sv != (uint64_t)sysentvec)
+                return EPERM;
             if(copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
                 return EFAULT;
         }
@@ -154,6 +158,29 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         else if(free_idx == SHARED_SUD_SLOTS)
         {
             free_idx = i;
+        }
+    }
+
+    /* If the table is full, sweep stale slots whose thread pointer was
+     * freed/recycled after a signal kill or forced close (e.g. PS button). */
+    if(match_idx == SHARED_SUD_SLOTS && free_idx == SHARED_SUD_SLOTS)
+    {
+        for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+        {
+            if(shared_area.sud_slots[i].active)
+            {
+                uint64_t live_proc = 0;
+                if(kpeek64_checked(shared_area.sud_slots[i].td + td_proc, &live_proc)
+                || live_proc != shared_area.sud_slots[i].proc)
+                {
+                    shared_area.sud_slots[i].active = 0;
+                    shared_area.sud_slots[i].td = 0;
+                    shared_area.sud_slots[i].proc = 0;
+                    __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+                    if(free_idx == SHARED_SUD_SLOTS)
+                        free_idx = i;
+                }
+            }
         }
     }
 
