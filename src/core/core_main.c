@@ -1877,6 +1877,32 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     };
     static const int num_syscalls_to_hook_for_ps5 = sizeof(syscalls_to_hook_for_ps5) / sizeof(syscalls_to_hook_for_ps5[0]);
 
+    enum { SUD_SYSCALL_LIMIT = 0x200 };
+    // Number-only exemptions also let colliding Windows syscalls reach PS5.
+    // Designated indices ensure every exempted syscall is below the limit.
+    static const uint8_t sud_native_syscall_skip[SUD_SYSCALL_LIMIT] = {
+        [SYS_read] = 1,
+        [SYS_write] = 1,
+        [SYS_open] = 1,
+        [SYS_recvmsg] = 1,
+        [SYS_sendmsg] = 1,
+        [SYS_recvfrom] = 1,
+        [SYS_ioctl] = 1,
+        [SYS_select] = 1,
+        [SYS_gettimeofday] = 1,
+        [SYS_readv] = 1,
+        [SYS_writev] = 1,
+        [SYS_sendto] = 1,
+        [SYS_fstat] = 1,
+        [SYS_poll] = 1,
+        [SYS_clock_gettime] = 1,
+        [SYS_nanosleep] = 1,
+        [SYS_sched_yield] = 1,
+        [SYS_kevent] = 1,
+        [SYS__umtx_op] = 1,
+        [SYS_lseek] = 1
+    };
+
     // Package mount interception is scoped to ShellCore. The four public
     // sceFs*GamePkg/sceFs*PprPkg wrappers further gate the individual calls.
     // ioctl is likewise only used by ShellCore's npdrm hook.
@@ -1904,7 +1930,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
     copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size);
     copyout(ps5_sv_table, offsets.sysents, ps5_sv_table_size);
-    memcpy(sud_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
     
     for (int i = 0; i < num_syscalls_to_hook_for_ps4; i++)
     {
@@ -1918,11 +1943,12 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         *((uint64_t*)(ps5_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
     }
 
-    // Dedicated all-hooked sysent table used only by processes that opt into SUD.
-    for (int i = 0; i < ps5_sv_count; i++)
+    // SUD starts from the normal kstuff table, preserving its hooks above 0x1ff.
+    memcpy(sud_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
+    for (int i = 0; i < ps5_sv_count && i < SUD_SYSCALL_LIMIT; i++)
     {
         uint64_t *sy_call = (uint64_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
-        if (*sy_call)
+        if (*sy_call && !sud_native_syscall_skip[i])
             *sy_call = offsets.syscall_cfi_table_jmp_int3;
     }
 
