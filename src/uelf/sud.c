@@ -9,13 +9,27 @@
 #include "utils.h"
 
 extern char syscall_after[];
+extern char p_sysent[];
 
 enum {
     SUD_USER_VA_LIMIT       = 0x0000800000000000ull,
     SUD_USER_VA_MIN         = 0x10000ull,
     SUD_EJUSTRETURN         = -2,
     SUD_PS5_R10_SENTINEL    = 0x515ca11ull,
+    SUD_DYNLIB_ALLOW_OFF    = 0x14c,
 };
+
+/* Offset of proc->p_dynlib per firmware. Extend as additional firmwares are verified. */
+static inline uint64_t sud_p_dynlib_offset(uint64_t fw)
+{
+    switch(fw)
+    {
+    case 0x1360:
+        return 0x3e8;
+    default:
+        return 0;
+    }
+}
 
 static inline void sud_lock(void)
 {
@@ -41,19 +55,29 @@ static inline uint64_t sud_resolve_td(uint64_t fallback_td)
     return fallback_td;
 }
 
+static inline uint64_t sud_resolve_proc(uint64_t td)
+{
+    uint64_t proc = 0;
+    if(td && !kpeek64_checked(td + td_proc, &proc))
+        return proc;
+    return 0;
+}
+
 int sud_query_thread(uint64_t td)
 {
     if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
         return 0;
 
     td = sud_resolve_td(td);
+    uint64_t proc = sud_resolve_proc(td);
     int active = 0;
     sud_lock();
     for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            active = 1;
+            if(proc && shared_area.sud_slots[i].proc == proc)
+                active = 1;
             break;
         }
     }
@@ -78,6 +102,38 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         return EINVAL;
     if(selector && !is_valid_user_addr(selector))
         return EINVAL;
+
+    uint64_t dynlib_off = sud_p_dynlib_offset(FWVER);
+    if(!dynlib_off)
+        return ENOSYS;
+
+    uint64_t proc = sud_resolve_proc(td);
+    if(!proc)
+        return EFAULT;
+
+    uint64_t p_dynlib = 0;
+    if(kpeek64_checked(proc + dynlib_off, &p_dynlib) || !p_dynlib)
+        return EFAULT;
+
+    /* Switch this process alone to the all-hooked SUD sysentvec so non-SUD
+     * processes keep the minimal syscall hook list with zero extra overhead. */
+    uint64_t sud_sv = __atomic_load_n(&shared_area.sud_sysentvec, __ATOMIC_RELAXED);
+    if(sud_sv)
+    {
+        uint64_t cur_sv = 0;
+        if(kpeek64_checked(proc + (uint64_t)p_sysent, &cur_sv))
+            return EFAULT;
+        if(cur_sv != sud_sv)
+        {
+            if(copy_u64_to_kernel(proc + (uint64_t)p_sysent, sud_sv))
+                return EFAULT;
+        }
+    }
+
+    /* Allow syscalls from outside libkernel for this process (amd64_syscall
+     * checks *(uint32_t*)(proc->p_dynlib + 0x14c) != 0 before rejecting). */
+    if(copy_u32_to_kernel(p_dynlib + SUD_DYNLIB_ALLOW_OFF, 1))
+        return EFAULT;
 
     uint64_t allow_end = allow_start + allow_len;
     int err = ENOMEM;
@@ -106,6 +162,7 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
     {
         int was_active = (shared_area.sud_slots[idx].active != 0);
         shared_area.sud_slots[idx].td = td;
+        shared_area.sud_slots[idx].proc = proc;
         shared_area.sud_slots[idx].allow_start = allow_start;
         shared_area.sud_slots[idx].allow_end = allow_end;
         shared_area.sud_slots[idx].selector = selector;
@@ -116,18 +173,6 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         err = 0;
     }
     sud_unlock();
-
-    if(!err && FWVER == 0x1360)
-    {
-        /* Allow syscalls from outside libkernel for this process (amd64_syscall
-         * checks *(uint32_t*)(proc->p_dynlib + 0x14c) != 0 before rejecting). */
-        uint64_t proc = 0, p_dynlib = 0;
-        if(!kpeek64_checked(td + td_proc, &proc) && proc
-        && !kpeek64_checked(proc + 0x3e8, &p_dynlib) && p_dynlib)
-        {
-            (void)copy_u32_to_kernel(p_dynlib + 0x14c, 1);
-        }
-    }
 
     return err;
 }
@@ -145,8 +190,32 @@ void sud_clear_thread(uint64_t td)
         {
             shared_area.sud_slots[i].active = 0;
             shared_area.sud_slots[i].td = 0;
+            shared_area.sud_slots[i].proc = 0;
             __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
             break;
+        }
+    }
+    sud_unlock();
+}
+
+void sud_clear_proc(uint64_t td)
+{
+    if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
+        return;
+
+    td = sud_resolve_td(td);
+    uint64_t proc = sud_resolve_proc(td);
+    sud_lock();
+    for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+    {
+        if(shared_area.sud_slots[i].active
+        && (shared_area.sud_slots[i].td == td
+            || (proc && shared_area.sud_slots[i].proc == proc)))
+        {
+            shared_area.sud_slots[i].active = 0;
+            shared_area.sud_slots[i].td = 0;
+            shared_area.sud_slots[i].proc = 0;
+            __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
         }
     }
     sud_unlock();
@@ -158,6 +227,10 @@ int try_dispatch_syscall_user(uint64_t* regs)
         return 0;
 
     uint64_t td = sud_resolve_td(regs[RDI]);
+    uint64_t cur_proc = sud_resolve_proc(td);
+    if(!cur_proc)
+        return 0;
+
     struct kstuff_sud_slot slot;
     int found = 0;
 
@@ -166,8 +239,19 @@ int try_dispatch_syscall_user(uint64_t* regs)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            slot = shared_area.sud_slots[i];
-            found = 1;
+            if(shared_area.sud_slots[i].proc == cur_proc)
+            {
+                slot = shared_area.sud_slots[i];
+                found = 1;
+            }
+            else
+            {
+                /* Stale slot from a recycled thread pointer; reclaim it. */
+                shared_area.sud_slots[i].active = 0;
+                shared_area.sud_slots[i].td = 0;
+                shared_area.sud_slots[i].proc = 0;
+                __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+            }
             break;
         }
     }

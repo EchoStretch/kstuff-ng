@@ -81,7 +81,9 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     }
     if(allow_kekcall && try_dispatch_syscall_user(regs))
         RETURN_HANDLE_SYSCALL();
-    if(IS(exit) || IS(thr_exit) || IS(execve))
+    if(IS(exit) || IS(execve))
+        sud_clear_proc(regs[RDI]);
+    else if(IS(thr_exit))
         sud_clear_thread(regs[RDI]);
 #ifndef FREEBSD
     if(IS_FPKG(ioctl) || IS_PS4(ioctl))

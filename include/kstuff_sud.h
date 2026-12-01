@@ -1,8 +1,22 @@
 #pragma once
 
 #include <stdint.h>
-#include <stddef.h>
-#include <sys/syscall.h>
+
+/*
+ * Syscall User Dispatch (SUD) ABI for kstuff-ng (kekcall #8).
+ *
+ * Userland invokes SYS_getppid through libkernel's syscall gate with:
+ *   rax = SYS_getppid | ((uint64_t)KSTUFF_KEKCALL_SET_SUD << 32)
+ *   rdi = mode (KSTUFF_SUD_MODE_OFF / ON / QUERY)
+ *   rsi = allow_start (start of allowed syscall region, e.g. libkernel.sprx)
+ *   rdx = allow_len   (length of allowed syscall region)
+ *   r8  = selector    (userland volatile uint8_t* selector: 0=allow, 1=dispatch)
+ *   r9  = handler     (userland trampoline entry point)
+ *
+ * On dispatch, kstuff redirects RIP to `handler` with:
+ *   rdi = pointer to `struct kstuff_sud_context` pushed below the 128-byte red zone
+ *   rsp = 16-byte aligned stack pointer below the context
+ */
 
 enum {
     KSTUFF_KEKCALL_SET_SUD = 8,
@@ -33,58 +47,3 @@ struct kstuff_sud_context {
 };
 
 typedef void (*kstuff_sud_handler_t)(struct kstuff_sud_context *ctx);
-
-static inline uint64_t kstuff_sud_kekcall(uint64_t mode, uint64_t allow_start,
-                                          uint64_t allow_len, uint64_t selector,
-                                          uint64_t handler)
-{
-    register uint64_t r10 __asm__("r10") = 0;
-    register uint64_t r8  __asm__("r8")  = selector;
-    register uint64_t r9  __asm__("r9")  = handler;
-    uint64_t rax = (uint64_t)SYS_getppid | ((uint64_t)KSTUFF_KEKCALL_SET_SUD << 32);
-    __asm__ volatile(
-        "syscall"
-        : "+a"(rax)
-        : "D"(mode), "S"(allow_start), "d"(allow_len), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory"
-    );
-    return rax;
-}
-
-static inline int kstuff_sud_enable(const void *allow_start, size_t allow_len,
-                                    volatile uint8_t *selector,
-                                    kstuff_sud_handler_t handler)
-{
-    return (int)kstuff_sud_kekcall(KSTUFF_SUD_MODE_ON,
-                                   (uintptr_t)allow_start,
-                                   (uint64_t)allow_len,
-                                   (uintptr_t)selector,
-                                   (uintptr_t)handler);
-}
-
-static inline int kstuff_sud_disable(void)
-{
-    return (int)kstuff_sud_kekcall(KSTUFF_SUD_MODE_OFF, 0, 0, 0, 0);
-}
-
-static inline int kstuff_sud_query(void)
-{
-    return (int)kstuff_sud_kekcall(KSTUFF_SUD_MODE_QUERY, 0, 0, 0, 0);
-}
-
-__attribute__((noinline, naked))
-static void kstuff_sud_resume(const struct kstuff_sud_context *ctx, uint64_t ret_val)
-{
-    __asm__ volatile(
-        "movq %rsi, %rax\n\t"
-        "movq 56(%rdi), %rbx\n\t"
-        "movq 64(%rdi), %rbp\n\t"
-        "movq 88(%rdi), %r12\n\t"
-        "movq 96(%rdi), %r13\n\t"
-        "movq 104(%rdi), %r14\n\t"
-        "movq 112(%rdi), %r15\n\t"
-        "movq 120(%rdi), %rcx\n\t"
-        "movq 136(%rdi), %rsp\n\t"
-        "jmpq *%rcx\n\t"
-    );
-}

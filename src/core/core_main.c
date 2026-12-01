@@ -1863,6 +1863,28 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\napplying kdata patches... ", (uintptr_t)31);
 
 #ifdef USE_INT3_SYSCALL_HOOK
+    static const int syscalls_to_hook_for_ps4[] = {
+        SYS_execve,
+        SYS_dynlib_load_prx,
+        SYS_get_self_auth_info,
+        SYS_get_sdk_compiled_version,
+        SYS_getppid,
+        SYS_mprotect
+    };
+    static const int num_syscalls_to_hook_for_ps4 = sizeof(syscalls_to_hook_for_ps4) / sizeof(syscalls_to_hook_for_ps4[0]);
+
+    static const int syscalls_to_hook_for_ps5[] = {
+        SYS_execve,
+        SYS_dynlib_load_prx,
+        SYS_get_self_auth_info,
+        SYS_get_sdk_compiled_version,
+        SYS_get_fpkg_sdk_compiled_version,
+        SYS_getppid,
+        SYS_mprotect,
+        SYS_mdbg_call
+    };
+    static const int num_syscalls_to_hook_for_ps5 = sizeof(syscalls_to_hook_for_ps5) / sizeof(syscalls_to_hook_for_ps5[0]);
+
     // Package mount interception is scoped to ShellCore. The four public
     // sceFs*GamePkg/sceFs*PprPkg wrappers further gate the individual calls.
     // ioctl is likewise only used by ShellCore's npdrm hook.
@@ -1875,31 +1897,39 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     static const int num_extra_syscalls_to_hook_for_shellcore = sizeof(extra_syscalls_to_hook_for_shellcore) / sizeof(extra_syscalls_to_hook_for_shellcore[0]);
 
     int ps4_sv_table_size = ((int)kread8(offsets.sysentvec_ps4)) * sizeof(struct sysent);
-    int ps5_sv_table_size = ((int)kread8(offsets.sysentvec)) * sizeof(struct sysent);
+    int ps5_sv_count = (int)kread8(offsets.sysentvec);
+    int ps5_sv_table_size = ps5_sv_count * sizeof(struct sysent);
         
     // avoid writing to sysents directly, make copies and set those in the sysentvec
     // the uelf needs the og values anyway and this also saves us from needing a primitive to write to rodata
     char* ps4_sv_table = mmap(0, ps4_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     char* ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     char* shellcore_ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
-    if (ps4_sv_table == MAP_FAILED || ps5_sv_table == MAP_FAILED || shellcore_ps5_sv_table == MAP_FAILED)
+    char* sud_ps5_sv_table = mmap(0, ps5_sv_table_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (ps4_sv_table == MAP_FAILED || ps5_sv_table == MAP_FAILED
+        || shellcore_ps5_sv_table == MAP_FAILED || sud_ps5_sv_table == MAP_FAILED)
         die();
 
     copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size);
     copyout(ps5_sv_table, offsets.sysents, ps5_sv_table_size);
+    memcpy(sud_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);
     
-    int ps4_sv_count = (int)kread8(offsets.sysentvec_ps4);
-    int ps5_sv_count = (int)kread8(offsets.sysentvec);
-    for (int i = 0; i < ps4_sv_count; i++)
+    for (int i = 0; i < num_syscalls_to_hook_for_ps4; i++)
     {
-        uint64_t *sy_call = (uint64_t*)(ps4_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
-        if (*sy_call)
-            *sy_call = offsets.syscall_cfi_table_jmp_int3;
+        int syscall = syscalls_to_hook_for_ps4[i];
+        *((uint64_t*)(ps4_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
     }
 
+    for (int i = 0; i < num_syscalls_to_hook_for_ps5; i++)
+    {
+        int syscall = syscalls_to_hook_for_ps5[i];
+        *((uint64_t*)(ps5_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
+    }
+
+    // Dedicated all-hooked sysent table used only by processes that opt into SUD.
     for (int i = 0; i < ps5_sv_count; i++)
     {
-        uint64_t *sy_call = (uint64_t*)(ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
+        uint64_t *sy_call = (uint64_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
         if (*sy_call)
             *sy_call = offsets.syscall_cfi_table_jmp_int3;
     }
@@ -1914,6 +1944,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t fake_ps4_sv_table = (uint64_t)kmalloc(ps4_sv_table_size);
     uint64_t fake_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
     uint64_t fake_shellcore_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
+    uint64_t fake_sud_ps5_sv_table = (uint64_t)kmalloc(ps5_sv_table_size);
 
     // this locks up if copied in 1 go
     for (int i = 0; i < ps4_sv_table_size; i += 0x1000)
@@ -1925,18 +1956,29 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
         copyin(fake_shellcore_ps5_sv_table + i, shellcore_ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
 
+    for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
+        copyin(fake_sud_ps5_sv_table + i, sud_ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
+
     copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8);
     copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8);
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
-    if (fake_shellcore_sysentvec == MAP_FAILED)
+    char* fake_sud_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (fake_shellcore_sysentvec == MAP_FAILED || fake_sud_sysentvec == MAP_FAILED)
         die();
 
     copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500);
+    memcpy(fake_sud_sysentvec, fake_shellcore_sysentvec, 0x500);
     *((uint64_t*)(fake_shellcore_sysentvec + sv_table)) = fake_shellcore_ps5_sv_table;
+    *((uint64_t*)(fake_sud_sysentvec + sv_table)) = fake_sud_ps5_sv_table;
 
     uint64_t fake_sysentvec_for_shellcore = (uint64_t)kmalloc(0x500);
+    uint64_t fake_sysentvec_for_sud = (uint64_t)kmalloc(0x500);
     copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500);
+    copyin(fake_sysentvec_for_sud, fake_sud_sysentvec, 0x500);
+
+    uint64_t sud_sv_slot = (uint64_t)&((struct shared_area_layout*)shared_area_kernel)->sud_sysentvec;
+    copyin(sud_sv_slot, &fake_sysentvec_for_sud, sizeof(fake_sysentvec_for_sud));
 
     int shellcore_pid = find_proc("SceShellCore");
     if (shellcore_pid <= 0)

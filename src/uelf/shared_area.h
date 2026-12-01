@@ -447,8 +447,11 @@ struct shared_area_layout
     uint64_t fpkg_resume_shadow_kernel;
     uint64_t sud_lock;
     uint64_t sud_active_count;
+    /* Dedicated all-hooked sysentvec installed per-process when opting into SUD. */
+    uint64_t sud_sysentvec;
     struct kstuff_sud_slot {
         uint64_t td;
+        uint64_t proc;
         uint64_t allow_start;
         uint64_t allow_end;
         uint64_t selector;
@@ -487,8 +490,8 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl 
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 20232, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 21264, "unexpected shared_area size");
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 14064, "unexpected non-OBS shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 15096, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");
