@@ -65,6 +65,29 @@ static inline void sud_unlock(void)
     __atomic_store_n(&shared_area.sud_lock, 0, __ATOMIC_RELEASE);
 }
 
+static inline size_t sud_count_locked(void)
+{
+    return __atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED);
+}
+
+static inline void sud_lookup_update_begin(void)
+{
+    __atomic_fetch_add(&shared_area.sud_lookup_seq, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void sud_lookup_update_end(void)
+{
+    __atomic_fetch_add(&shared_area.sud_lookup_seq, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void sud_publish_count_locked(size_t count)
+{
+    __atomic_store_n(&shared_area.sud_single_td,
+                     count == 1 ? shared_area.sud_slots[0].td : 0,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&shared_area.sud_active_count, count, __ATOMIC_RELAXED);
+}
+
 static inline int is_valid_user_addr(uint64_t addr)
 {
     return addr >= SUD_USER_VA_MIN && addr < SUD_USER_VA_LIMIT;
@@ -97,11 +120,13 @@ static inline int sud_resolve_pid(uint64_t proc, uint32_t *pid_out)
 
 static inline void sud_clear_slot_locked(size_t i)
 {
-    shared_area.sud_slots[i].active = 0;
-    shared_area.sud_slots[i].pid = 0;
-    shared_area.sud_slots[i].td = 0;
-    shared_area.sud_slots[i].proc = 0;
-    __atomic_fetch_sub(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+    size_t last = sud_count_locked() - 1;
+    sud_lookup_update_begin();
+    if(i != last)
+        shared_area.sud_slots[i] = shared_area.sud_slots[last];
+    shared_area.sud_slots[last] = (struct kstuff_sud_slot){0};
+    sud_publish_count_locked(last);
+    sud_lookup_update_end();
 }
 
 int sud_query_thread(uint64_t td)
@@ -118,7 +143,7 @@ int sud_query_thread(uint64_t td)
     uint64_t current_sv = 0;
     int have_sv = proc && !kpeek64_checked(proc + (uint64_t)p_sysent,
                                             &current_sv);
-    for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+    for(size_t i = 0; i < sud_count_locked(); i++)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
@@ -191,64 +216,55 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         goto out;
     }
 
-    size_t free_idx = SHARED_SUD_SLOTS;
     size_t match_idx = SHARED_SUD_SLOTS;
-    for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+    for(size_t i = 0; i < sud_count_locked(); i++)
     {
-        if(shared_area.sud_slots[i].active)
+        if(shared_area.sud_slots[i].td == td)
         {
-            if(shared_area.sud_slots[i].td == td)
+            /* An exec or a reused thread address can leave an old slot
+             * behind.  Reuse it only for the same live process image. */
+            if(shared_area.sud_slots[i].proc == proc
+            && shared_area.sud_slots[i].pid == pid && cur_sv == sud_sv)
+                match_idx = i;
+            else
             {
-                /* An exec or a reused thread address can leave an old slot
-                 * behind.  Reuse it only for the same live process image. */
-                if(shared_area.sud_slots[i].proc == proc
-                && shared_area.sud_slots[i].pid == pid && cur_sv == sud_sv)
-                    match_idx = i;
-                else
-                {
-                    sud_clear_slot_locked(i);
-                    free_idx = i;
-                }
-                break;
+                sud_clear_slot_locked(i);
             }
-        }
-        else if(free_idx == SHARED_SUD_SLOTS)
-        {
-            free_idx = i;
+            break;
         }
     }
 
     /* If the table is full, sweep stale slots whose thread/proc pointer was
      * freed or recycled by UMA after a signal kill or forced close (PS button). */
-    if(match_idx == SHARED_SUD_SLOTS && free_idx == SHARED_SUD_SLOTS)
+    if(match_idx == SHARED_SUD_SLOTS
+    && sud_count_locked() == SHARED_SUD_SLOTS)
     {
-        for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+        for(size_t i = 0; i < sud_count_locked(); i++)
         {
-            if(shared_area.sud_slots[i].active)
+            uint64_t live_proc = 0;
+            uint64_t live_sv = 0;
+            uint32_t live_pid = 0;
+            if(kpeek64_checked(shared_area.sud_slots[i].td + td_proc, &live_proc)
+            || live_proc != shared_area.sud_slots[i].proc
+            || !sud_resolve_pid(live_proc, &live_pid)
+            || live_pid != shared_area.sud_slots[i].pid
+            || kpeek64_checked(live_proc + (uint64_t)p_sysent, &live_sv)
+            || live_sv != sud_sv)
             {
-                uint64_t live_proc = 0;
-                uint64_t live_sv = 0;
-                uint32_t live_pid = 0;
-                if(kpeek64_checked(shared_area.sud_slots[i].td + td_proc, &live_proc)
-                || live_proc != shared_area.sud_slots[i].proc
-                || !sud_resolve_pid(live_proc, &live_pid)
-                || live_pid != shared_area.sud_slots[i].pid
-                || kpeek64_checked(live_proc + (uint64_t)p_sysent, &live_sv)
-                || live_sv != sud_sv)
-                {
-                    sud_clear_slot_locked(i);
-                    if(free_idx == SHARED_SUD_SLOTS)
-                        free_idx = i;
-                }
+                sud_clear_slot_locked(i);
+                break;
             }
         }
     }
 
-    size_t idx = (match_idx < SHARED_SUD_SLOTS) ? match_idx : free_idx;
+    size_t idx = (match_idx < SHARED_SUD_SLOTS)
+        ? match_idx : sud_count_locked();
     if(idx < SHARED_SUD_SLOTS)
     {
-        struct kstuff_sud_slot old_slot = shared_area.sud_slots[idx];
-        int was_active = (shared_area.sud_slots[idx].active != 0);
+        int was_active = (match_idx < SHARED_SUD_SLOTS);
+        struct kstuff_sud_slot old_slot = was_active
+            ? shared_area.sud_slots[idx] : (struct kstuff_sud_slot){0};
+        sud_lookup_update_begin();
         shared_area.sud_slots[idx].td = td;
         shared_area.sud_slots[idx].proc = proc;
         shared_area.sud_slots[idx].pid = pid;
@@ -258,7 +274,8 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         shared_area.sud_slots[idx].handler = handler;
         shared_area.sud_slots[idx].active = 1;
         if(!was_active)
-            __atomic_fetch_add(&shared_area.sud_active_count, 1, __ATOMIC_RELAXED);
+            sud_publish_count_locked(idx + 1);
+        sud_lookup_update_end();
 
         /* Keep the slot live while the process-wide fields are changing.
          * If either write fails, restore the original state before dropping
@@ -274,7 +291,11 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
             if(restored)
             {
                 if(was_active)
+                {
+                    sud_lookup_update_begin();
                     shared_area.sud_slots[idx] = old_slot;
+                    sud_lookup_update_end();
+                }
                 else
                     sud_clear_slot_locked(idx);
             }
@@ -295,9 +316,9 @@ void sud_clear_thread(uint64_t td)
 
     td = sud_resolve_td(td);
     sud_lock();
-    for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+    for(size_t i = 0; i < sud_count_locked(); i++)
     {
-        if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
+        if(shared_area.sud_slots[i].td == td)
         {
             sud_clear_slot_locked(i);
             break;
@@ -316,15 +337,16 @@ void sud_clear_proc(uint64_t td)
     uint32_t pid = 0;
     int have_pid = sud_resolve_pid(proc, &pid);
     sud_lock();
-    for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+    for(size_t i = 0; i < sud_count_locked(); )
     {
-        if(shared_area.sud_slots[i].active
-        && (shared_area.sud_slots[i].td == td
+        if(shared_area.sud_slots[i].td == td
             || (proc && shared_area.sud_slots[i].proc == proc
-                && (!have_pid || shared_area.sud_slots[i].pid == pid))))
+                && (!have_pid || shared_area.sud_slots[i].pid == pid)))
         {
             sud_clear_slot_locked(i);
         }
+        else
+            i++;
     }
     sud_unlock();
 }
@@ -341,17 +363,38 @@ static inline int sud_reject_syscall(uint64_t* regs)
 
 int try_dispatch_syscall_user(uint64_t* regs)
 {
-    if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
+    size_t active = __atomic_load_n(&shared_area.sud_active_count,
+                                    __ATOMIC_ACQUIRE);
+    if(active == 0)
         return 0;
 
     /* The syscall trap already supplies the current thread in RDI. */
     uint64_t td = regs[RDI];
+    /* With one SUD thread, other threads can bypass the shared lock.  A
+     * stable even generation makes this a conservative negative check. */
+    if(active == 1)
+    {
+        uint64_t seq = __atomic_load_n(&shared_area.sud_lookup_seq,
+                                       __ATOMIC_SEQ_CST);
+        if(!(seq & 1))
+        {
+            uint64_t only_td = __atomic_load_n(&shared_area.sud_single_td,
+                                                __ATOMIC_RELAXED);
+            size_t count = __atomic_load_n(&shared_area.sud_active_count,
+                                            __ATOMIC_RELAXED);
+            if(count == 1 && only_td != td
+            && seq == __atomic_load_n(&shared_area.sud_lookup_seq,
+                                      __ATOMIC_SEQ_CST))
+                return 0;
+        }
+    }
+
     struct kstuff_sud_slot slot;
     int found = 0;
     sud_lock();
-    for(size_t i = 0; i < SHARED_SUD_SLOTS; i++)
+    for(size_t i = 0; i < sud_count_locked(); i++)
     {
-        if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
+        if(shared_area.sud_slots[i].td == td)
         {
             slot = shared_area.sud_slots[i];
             found = 1;
