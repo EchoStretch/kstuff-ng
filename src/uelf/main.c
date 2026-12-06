@@ -16,6 +16,7 @@
 #include "npdrm.h"
 #include "shared_area.h"
 #include "fpkg_resume_worker.h"
+#include "sud.h"
 
 int have_error_code;
 int intno;
@@ -53,14 +54,7 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
 #ifdef FREEBSD
 #define IS_PS4(which) 0
 #else
-    #define IS_PS4(which) (sysent == (uint64_t)&sysents_ps4[SYS_##which])
-    if(IS_FPKG(ioctl) || IS_PS4(ioctl))
-    {
-        METRIC_INC(syscall_ioctl_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
-        handle_ioctl_syscall(regs);
-        RETURN_HANDLE_SYSCALL();
-    }
+#define IS_PS4(which) (sysent == (uint64_t)&sysents_ps4[SYS_##which])
 #endif
 #define IS(which) (IS_FPKG(which) || IS_PS4(which))
     if(allow_kekcall && IS_FPKG(getppid))
@@ -82,11 +76,26 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
             regs[RAX] = err;
             regs[RSP] += sizeof(uint64_t);
             regs[RIP] = (uint64_t)syscall_after;
+            RETURN_HANDLE_SYSCALL();
         }
-
+    }
+    if(allow_kekcall && try_dispatch_syscall_user(regs))
+        RETURN_HANDLE_SYSCALL();
+    /* A failed execve keeps the old image and its SUD registration.  A
+     * successful exec selects a fresh sysentvec; sud.c checks that pointer
+     * before using or recycling an old thread slot. */
+    if(IS(exit))
+        sud_clear_proc(regs[RDI]);
+    else if(IS(thr_exit))
+        sud_clear_thread(regs[RDI]);
+#ifndef FREEBSD
+    if(IS_FPKG(ioctl) || IS_PS4(ioctl))
+    {
+        METRIC_INC(syscall_ioctl_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
+        handle_ioctl_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
-#ifndef FREEBSD
     if(IS(mprotect) || IS_FPKG(mdbg_call))
     {
         METRIC_INC(syscall_fix_dispatches);
@@ -343,9 +352,12 @@ void handle(uint64_t* regs)
     else if(!initial_from_user && !initial_from_copyio
          && intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
     {
-        int sysno = kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
+        uint32_t sysno = (uint32_t)kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
         uint64_t proc = kpeek64(regs[RDI]+td_proc);
         uint64_t proc_sysent = kpeek64(proc + (uint64_t)p_sysent);
+        uint32_t sv_size = (uint32_t)kpeek64(proc_sysent);
+        if(sysno >= sv_size)
+            sysno = 0;
         int is_ps4 = (proc_sysent == (uint64_t)sysentvec_ps4);
         regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + sysno * sizeof(struct sysent);
         regs[RIP] = kpeek64(regs[RAX] + __builtin_offsetof(struct sysent, sy_call));

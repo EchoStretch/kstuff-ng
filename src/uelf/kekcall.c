@@ -9,6 +9,7 @@
 #include "utils.h"
 #include "log.h"
 #include "fpkg.h"
+#include "sud.h"
 
 extern char syscall_after[];
 extern char doreti_iret[];
@@ -178,6 +179,19 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
             args[RAX] = result;
         return err;
     }
+    else if(nr == KSTUFF_KEKCALL_SET_SUD)
+    {
+        if(args[RDI] == KSTUFF_SUD_MODE_QUERY)
+        {
+            args[RAX] = (uint64_t)sud_query_thread(regs[RDI]);
+            return 0;
+        }
+        int err = sud_set_dispatch(regs[RDI], args[RDI], args[RSI],
+                                   args[RDX], args[R8], args[R9]);
+        if(!err)
+            args[RAX] = 0;
+        return err;
+    }
     else if(nr == 0xffffffff)
     {
         args[RAX] = 0;
@@ -331,5 +345,9 @@ fail_remote_syscall:
                 kpoke64(tail[0]+td_retval, retval);
         }
         regs[RIP] = tail[8];
+    }
+    else if(trap == 5)
+    {
+        sud_handle_copyout_trap(regs);
     }
 }
