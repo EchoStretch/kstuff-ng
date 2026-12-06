@@ -587,7 +587,9 @@ void sud_handle_copyout_trap(uint64_t* regs)
         return;
     }
 
-    if(copy_u32_to_kernel(tail.p_pcb_flags, (uint32_t)tail.pcb_flags_val | PCB_FULL_IRET))
+    uint32_t pcb_flags_val = 0;
+    if(copy_u32_from_kernel(&pcb_flags_val, tail.p_pcb_flags)
+    || copy_u32_to_kernel(tail.p_pcb_flags, pcb_flags_val | PCB_FULL_IRET))
     {
         (void)sud_reject_syscall(regs);
         return;
@@ -599,7 +601,7 @@ void sud_handle_copyout_trap(uint64_t* regs)
         (void)copy_u64_to_kernel(tail.frame + iret_rdi, tail.orig_rdi);
         (void)copy_u64_to_kernel(tail.frame + iret_rsp, tail.orig_rsp);
         (void)copy_u64_to_kernel(tail.frame + iret_rip, tail.orig_rip);
-        (void)copy_u32_to_kernel(tail.p_pcb_flags, (uint32_t)tail.pcb_flags_val);
+        (void)copy_u32_to_kernel(tail.p_pcb_flags, pcb_flags_val);
         (void)sud_reject_syscall(regs);
         return;
     }
