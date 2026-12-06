@@ -27,12 +27,17 @@ static int sha256_submit(struct uelf_sha256_context* ctx, const void* data, uint
 void uelf_sha256_init(struct uelf_sha256_context* ctx)
 {
     isal_hash_ctx_init(&ctx->ctx);
+    ctx->ctx.total_length = 0;
     ctx->next_flags = ISAL_HASH_FIRST;
 }
 
 int uelf_sha256_update(struct uelf_sha256_context* ctx, const void* data, size_t len)
 {
     const uint8_t* p = data;
+
+    /* SHA-256 encodes the total bit length in a 64-bit field. */
+    if(len > UINT64_MAX / 8 - ctx->ctx.total_length)
+        return -1;
 
     while(len)
     {

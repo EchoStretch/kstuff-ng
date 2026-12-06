@@ -9,6 +9,27 @@ _Static_assert(FPKG_BOOTSTRAP_COUNT == FPKG_BOOTSTRAP_RECORD_COUNT,
                "bootstrap record count");
 _Static_assert(sizeof(struct fpkg_bootstrap_record) == 16,
                "bootstrap record ABI");
+
+static unsigned g_success_cycle;
+static unsigned g_success_lane;
+
+void fpkg_bootstrap_reset_success(void) {
+    g_success_cycle = 0;
+    g_success_lane = 0;
+}
+
+void fpkg_bootstrap_record_success(unsigned cycle, unsigned lane) {
+    g_success_cycle = cycle;
+    g_success_lane = lane;
+}
+
+int fpkg_bootstrap_get_success(unsigned *cycle, unsigned *lane) {
+    if (!g_success_cycle || !cycle || !lane)
+        return 0;
+    *cycle = g_success_cycle;
+    *lane = g_success_lane;
+    return 1;
+}
 _Static_assert(sizeof(struct fpkg_bootstrap_deci_plan) ==
                    FPKG_BOOTSTRAP_DECI_RESTORE_OFF &&
                sizeof(struct fpkg_bootstrap_deci_result) ==
@@ -29,8 +50,7 @@ int fpkg_bootstrap_decode_deci_result(
         struct fpkg_bootstrap_worker_result *result) {
     if (!deci || !result || deci->nonce != nonce ||
         (deci->marker != FPKG_BOOTSTRAP_RESULT_MARKER &&
-         deci->marker != FPKG_BOOTSTRAP_RESULT_RESTORED &&
-         deci->marker != FPKG_BOOTSTRAP_RESULT_HOOK_LIVE))
+         deci->marker != FPKG_BOOTSTRAP_RESULT_RESTORED))
         return -1;
     memset(result, 0, sizeof(*result));
     result->nonce = deci->nonce;
@@ -58,8 +78,6 @@ struct fpkg_bootstrap_result fpkg_bootstrap_result_from_worker(
     result.publications = reply->publications;
     result.restored =
         reply->marker == FPKG_BOOTSTRAP_RESULT_RESTORED;
-    result.hook_live =
-        reply->marker == FPKG_BOOTSTRAP_RESULT_HOOK_LIVE;
     return result;
 }
 
@@ -102,9 +120,6 @@ int fpkg_bootstrap_result_valid(const struct fpkg_bootstrap_result *result,
     case FPKG_BOOTSTRAP_MSGBUF_TABLE:
         return result->status == 0 && result->verified == count &&
                result->restored == 1 && result->publications == 4;
-    case FPKG_BOOTSTRAP_MSGBUF_CODE:
-        return result->status == 0 && result->verified == count &&
-               result->hook_live == 1 && result->publications == 3;
     }
     return 0;
 }

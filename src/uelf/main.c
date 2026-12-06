@@ -349,7 +349,8 @@ void handle(uint64_t* regs)
 #endif
         RETURN_HANDLE();
     }
-    else if(intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
+    else if(!initial_from_user && !initial_from_copyio
+         && intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
     {
         uint32_t sysno = (uint32_t)kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
         uint64_t proc = kpeek64(regs[RDI]+td_proc);

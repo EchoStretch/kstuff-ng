@@ -116,6 +116,11 @@ int try_handle_npdrm_mailbox(uint64_t *regs, uint64_t lr)
         METRIC_INC(npdrm_cmd6);
 
     uint64_t rif_pa = request_hdr.rif_pa;
+    /* A malformed physical address must not turn a debug-RIF probe into an
+     * out-of-range direct-map read or response write. */
+    if (rif_pa < 0x1000 ||
+        rif_pa > (1ull << 39) - sizeof(struct RifCmd56MemoryLayout))
+        RETURN_NPDRM(1);
     const struct Rif* rif = (const struct Rif*)(DMEM + rif_pa);
 
     if (rif->type != 0x2)

@@ -13,13 +13,17 @@ CFLAGS += -MMD -MP
 FPKG_FW_14_PLUS ?= 0
 FPKG_RESUME_TIMEOUT_US ?= 60000000
 KSTUFF_OBS ?= 0
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/gdb_stub -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DPS5KEK -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US)
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US)
 
-ifneq ($(filter $(KSTUFF_OBS),0 1),$(KSTUFF_OBS))
+ifneq ($(KSTUFF_OBS),0)
+ifneq ($(KSTUFF_OBS),1)
 $(error KSTUFF_OBS must be 0 or 1)
 endif
-ifneq ($(filter $(FPKG_FW_14_PLUS),0 1),$(FPKG_FW_14_PLUS))
+endif
+ifneq ($(FPKG_FW_14_PLUS),0)
+ifneq ($(FPKG_FW_14_PLUS),1)
 $(error FPKG_FW_14_PLUS must be 0 or 1)
+endif
 endif
 
 BUILD_CONFIG := .build-config
@@ -28,12 +32,12 @@ BUILD_CONFIG := .build-config
 FORCE:
 
 $(BUILD_CONFIG): FORCE
-	@tmp="$@.tmp"; \
+	@set -e; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
 	printf 'KSTUFF_OBS=%s\nFPKG_FW_14_PLUS=%s\nFPKG_RESUME_TIMEOUT_US=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
 		"$(KSTUFF_OBS)" "$(FPKG_FW_14_PLUS)" "$(FPKG_RESUME_TIMEOUT_US)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
-	if test -f "$@" && cmp -s "$$tmp" "$@"; then rm -f "$$tmp"; else mv "$$tmp" "$@"; fi
+	if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
  
-SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*' -not -name 'dbg_impl.c')
+SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
 
 OBJS := $(SRC:.c=.o)
 OBJS += src/core/end_shim.o
@@ -64,8 +68,6 @@ UELF_ARCH  ?= -march=znver2 -mtune=znver2
 LDLIBS := -lkernel \
           -lSceSystemService \
           -lSceUserService \
-          -lSceAppInstUtil \
-          -lSceFsInternalForVsh \
           -lsqlite3
 
 all: kstuff.elf
@@ -79,9 +81,6 @@ kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) Makefile
 CORE_CFLAGS := $(CFLAGS) -O0 -fno-stack-protector -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables
 src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -c -o $@ $<
-src/gdb_stub/%.o: src/gdb_stub/%.c $(BUILD_CONFIG)
-	$(CC) $(CPPFLAGS) $(CORE_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-parentheses -Wno-format -Wno-string-plus-int -Wno-pointer-sign -c -o $@ $<
-
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
@@ -127,7 +126,7 @@ $(FPKG_WRITE_OBJ): src/fpkg/fpkg_write_embed.S $(FPKG_WRITE_IMAGES) $(BUILD_CONF
 	$(CC) $(CPPFLAGS) -DFPKG_BUILD_OUT=$(FPKG_BUILD) -c $< -o $@
 
 # ---------------------------------------------------------------------------
-# External modules (auto-download if missing)
+# Pinned crypto submodules
 # ---------------------------------------------------------------------------
 MODULE   := module
 BEARSSL  := $(MODULE)/BearSSL
@@ -136,44 +135,16 @@ BSD_HDRS := $(PS5_PAYLOAD_SDK)/target/include
 
 GIT        ?= git
 
-# Upstream URLs used when git submodule is not registered
-BEARSSL_URL ?= https://www.bearssl.org/git/BearSSL
-ISAL_URL    ?= https://github.com/intel/isa-l_crypto.git
-
 BEARSSL_SENTINEL := $(BEARSSL)/src/ssl/ssl_engine.c
 ISAL_SENTINEL    := $(ISA_L)/include/isa-l_crypto/aes_xts.h
 
 .PHONY: modules
 modules:
-	@mkdir -p $(MODULE)
-	@rc=0; \
-	if [ ! -f "$(BEARSSL_SENTINEL)" ]; then \
-	  echo "  module: $(BEARSSL) not populated, trying submodule..."; \
-	  if ! $(GIT) submodule update --init --recursive --force --depth 1 "$(BEARSSL)" 2>/dev/null; then \
-	    echo "  module: submodule failed / not registered, cloning $(BEARSSL_URL)..."; \
-	    rm -rf "$(BEARSSL)"; \
-	    $(GIT) clone --depth 1 "$(BEARSSL_URL)" "$(BEARSSL)" || rc=1; \
-	  fi; \
-	  if [ ! -f "$(BEARSSL_SENTINEL)" ]; then \
-	    echo "  module: ERROR -- $(BEARSSL) still not populated."; \
-	    echo "  module:   check network access or set BEARSSL_URL="; \
-	    rc=1; \
-	  fi; \
+	@set -e; \
+	if [ ! -f "$(BEARSSL_SENTINEL)" ] || [ ! -f "$(ISAL_SENTINEL)" ]; then \
+	  $(GIT) submodule update --init --recursive "$(BEARSSL)" "$(ISA_L)"; \
 	fi; \
-	if [ ! -f "$(ISAL_SENTINEL)" ]; then \
-	  echo "  module: $(ISA_L) not populated, trying submodule..."; \
-	  if ! $(GIT) submodule update --init --recursive --force --depth 1 "$(ISA_L)" 2>/dev/null; then \
-	    echo "  module: submodule failed / not registered, cloning $(ISAL_URL)..."; \
-	    rm -rf "$(ISA_L)"; \
-	    $(GIT) clone --depth 1 "$(ISAL_URL)" "$(ISA_L)" || rc=1; \
-	  fi; \
-	  if [ ! -f "$(ISAL_SENTINEL)" ]; then \
-	    echo "  module: ERROR -- $(ISA_L) still not populated."; \
-	    echo "  module:   check network access or set ISAL_URL="; \
-	    rc=1; \
-	  fi; \
-	fi; \
-	exit $$rc
+	test -f "$(BEARSSL_SENTINEL)" && test -f "$(ISAL_SENTINEL)"
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
@@ -189,9 +160,10 @@ $(BEARSSL_LIB): | modules
 	    o="$(BEARSSL)/build/obj/$${f#$(BEARSSL)/src/}"; o="$${o%.c}.o"; \
 	    mkdir -p "$$(dirname "$$o")"; \
 	    if [ ! -f "$$o" ] || [ "$$f" -nt "$$o" ]; then \
-	      $(BEARSSL_CC) -W -Wall -Os -fPIC -I"$(BEARSSL)/src" -I"$(BEARSSL)/inc" -c -o "$$o" "$$f" || { \
-	        printf "bearssl: failed to compile %s\n" "$$f"; exit 1; \
+	      $(BEARSSL_CC) -W -Wall -Os -fPIC -I"$(BEARSSL)/src" -I"$(BEARSSL)/inc" -c -o "$$o.tmp" "$$f" || { \
+	        rm -f "$$o.tmp"; printf "bearssl: failed to compile %s\n" "$$f" >&2; exit 1; \
 	      }; \
+	      mv -f "$$o.tmp" "$$o"; \
 	    fi; \
 	  done' sh {} +
 	@echo "  bearssl: $$(find "$(BEARSSL)/build/obj" -name '*.o' | wc -l) objects total"
@@ -211,6 +183,13 @@ ISAL_OBJS := $(ISAL_OBJDIR)/isa_l_crypto_ps5_minimal.o \
              $(ISAL_OBJDIR)/XTS_AES_128_dec_expanded_key_avx.o \
              $(ISAL_OBJDIR)/isa_l_crypto_ps5_sha256_zen2.o \
              $(ISAL_OBJDIR)/sha256_ni_x1.o
+
+# These prerequisites may not exist when make first reads a fresh checkout.
+$(ISA_L)/aes/keyexp_128.asm $(ISA_L)/aes/cbc_dec_128_x8_avx.asm \
+$(ISA_L)/aes/XTS_AES_128_enc_expanded_key_avx.asm \
+$(ISA_L)/aes/XTS_AES_128_dec_expanded_key_avx.asm \
+$(ISA_L)/sha256_mb/sha256_ni_x1.asm: | modules
+	@test -f "$@" || { echo "Missing submodule source: $@" >&2; exit 1; }
 
 $(ISAL_OBJDIR):
 	mkdir -p $@

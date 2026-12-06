@@ -3,16 +3,16 @@ default rel
 section .text
 
 %ifidn __OUTPUT_FORMAT__, elf64
-%define arg0 rdi
-%define arg1 rsi
+%define blocks32 esi
 %else
-%define arg0 rcx
-%define arg1 rdx
+%define blocks32 edx
 %endif
 
 extern sha256_ni_x1
 
 global _sha256_ni_x1_zen2
 _sha256_ni_x1_zen2:
+        ; The C count is uint32_t, but sha256_ni_x1 uses the full register.
+        mov     blocks32, blocks32
         mov     r10d, 0x4000
         jmp     sha256_ni_x1

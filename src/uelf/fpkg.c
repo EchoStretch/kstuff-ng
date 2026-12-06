@@ -190,23 +190,40 @@ static void canonicalize_debug_gprs(uint64_t* regs)
         regs[gprs[i]] = canonicalize_debug_kernel_pointer(regs[gprs[i]]);
 }
 
-static int is_dmem_range(uint64_t address, uint64_t size)
-{
-    /* kelf maps the first 512 GiB of physical memory at DMEM. */
-    const uint64_t dmem_size = 1ull << 39;
-    /* A verified output allocation cannot reside in physical page zero.
-     * Rejecting it also prevents a zero-filled malformed request from
-     * becoming a write through the direct map. */
-    return size && address >= 0x1000 && address < dmem_size
-                && size <= dmem_size - address;
-}
-
 static int dmem_ranges_overlap(uint64_t first, uint64_t first_size,
                                uint64_t second, uint64_t second_size)
 {
-    /* Call only after both ranges have passed is_dmem_range(), which also
+    /* Call only after both ranges have passed uelf_dmem_range_valid(), which also
      * proves that the following end-address additions cannot overflow. */
     return first < second + second_size && second < first + first_size;
+}
+
+static int copy_legacy_eekpfs(uint8_t out[256], uint64_t sg_pa)
+{
+    /* verifySuperBlock receives a kernel-built scatter/gather descriptor.
+     * The 256-byte EEKPFS input spans at most two 16 KiB pages. */
+    if(!uelf_dmem_range_valid(sg_pa, 20))
+        return 0;
+    uint64_t total_size;
+    uint32_t segments;
+    memcpy(&total_size, DMEM + sg_pa + 8, sizeof(total_size));
+    memcpy(&segments, DMEM + sg_pa + 16, sizeof(segments));
+    if(total_size != 256 || !segments || segments > 2
+    || !uelf_dmem_range_valid(sg_pa, 32 + 16 * (uint64_t)segments))
+        return 0;
+
+    uint64_t copied = 0;
+    for(uint32_t i = 0; i < segments; i++)
+    {
+        uint64_t pa, size;
+        memcpy(&pa, DMEM + sg_pa + 32 + 16 * i, sizeof(pa));
+        memcpy(&size, DMEM + sg_pa + 40 + 16 * i, sizeof(size));
+        if(!size || size > 256 - copied || !uelf_dmem_range_valid(pa, size))
+            return 0;
+        memcpy(out + copied, DMEM + pa, size);
+        copied += size;
+    }
+    return copied == 256;
 }
 
 static uint16_t load_u16_unaligned(const uint8_t* p)
@@ -273,36 +290,38 @@ static int enter_fpkg_scope(uint64_t td, uint64_t kind)
     for(size_t i = 0; i < SHARED_FPKG_SCOPE_SLOTS; i++)
     {
         struct kstuff_fpkg_scope* slot = &shared_area.fpkg_scopes[i];
-        uint64_t owner = __atomic_load_n(&slot->td, __ATOMIC_ACQUIRE);
-        if(owner == td)
+        if(__atomic_load_n(&slot->td, __ATOMIC_ACQUIRE) != td)
+            continue;
+        uint64_t old = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+        for(;;)
         {
-            uint64_t old = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
-            for(;;)
-            {
-                if((old & FPKG_SCOPE_KIND_MASK) != kind)
-                    return EBUSY;
-                uint64_t depth = old >> FPKG_SCOPE_DEPTH_SHIFT;
-                if(!depth || depth == UINT32_MAX)
-                    return EBUSY;
-                uint64_t next = old + (1ull << FPKG_SCOPE_DEPTH_SHIFT);
-                if(__atomic_compare_exchange_n(&slot->state, &old, next, 0,
-                                               __ATOMIC_ACQ_REL,
-                                               __ATOMIC_ACQUIRE))
-                    return 0;
-            }
+            if((old & FPKG_SCOPE_KIND_MASK) != kind)
+                return EBUSY;
+            uint64_t depth = old >> FPKG_SCOPE_DEPTH_SHIFT;
+            if(!depth || depth == UINT32_MAX)
+                return EBUSY;
+            uint64_t next = old + (1ull << FPKG_SCOPE_DEPTH_SHIFT);
+            if(__atomic_compare_exchange_n(&slot->state, &old, next, 0,
+                                           __ATOMIC_ACQ_REL,
+                                           __ATOMIC_ACQUIRE))
+                return 0;
         }
-        if(!owner)
-        {
-            uint64_t expected = 0;
-            if(!__atomic_compare_exchange_n(&slot->td, &expected, td, 0,
-                                            __ATOMIC_ACQ_REL,
-                                            __ATOMIC_ACQUIRE))
-                continue;
-            __atomic_store_n(&slot->state,
-                             (1ull << FPKG_SCOPE_DEPTH_SHIFT) | kind,
-                             __ATOMIC_RELEASE);
-            return 0;
-        }
+    }
+
+    for(size_t i = 0; i < SHARED_FPKG_SCOPE_SLOTS; i++)
+    {
+        struct kstuff_fpkg_scope* slot = &shared_area.fpkg_scopes[i];
+        if(__atomic_load_n(&slot->td, __ATOMIC_ACQUIRE) != 0)
+            continue;
+        uint64_t expected = 0;
+        if(!__atomic_compare_exchange_n(&slot->td, &expected, td, 0,
+                                        __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            continue;
+        __atomic_store_n(&slot->state,
+                         (1ull << FPKG_SCOPE_DEPTH_SHIFT) | kind,
+                         __ATOMIC_RELEASE);
+        return 0;
     }
     return EBUSY;
 }
@@ -445,33 +464,34 @@ static int arm_current_fpkg_plaintext_latch(uint64_t* armed_td)
     {
         struct kstuff_fpkg_plaintext_latch* latch =
             &shared_area.fpkg_plaintext_latches[i];
-        uint64_t owner = __atomic_load_n(&latch->td,
-                                         __ATOMIC_ACQUIRE);
-        if(owner == td)
+        if(__atomic_load_n(&latch->td, __ATOMIC_ACQUIRE) != td)
+            continue;
+        uint64_t expected = 0;
+        if(!__atomic_compare_exchange_n(
+               &latch->state, &expected, FPKG_PFS_SESSION_ARMED, 0,
+               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+        if(armed_td)
+            *armed_td = td;
+        return 1;
+    }
+    for(size_t i = 0; i < SHARED_FPKG_PLAINTEXT_LATCH_SLOTS; i++)
+    {
+        struct kstuff_fpkg_plaintext_latch* latch =
+            &shared_area.fpkg_plaintext_latches[i];
+        if(__atomic_load_n(&latch->td, __ATOMIC_ACQUIRE) != 0)
+            continue;
+        uint64_t expected = 0;
+        if(__atomic_compare_exchange_n(&latch->td,
+                                       &expected, td, 0,
+                                       __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE))
         {
-            uint64_t expected = 0;
-            if(!__atomic_compare_exchange_n(
-                   &latch->state, &expected, FPKG_PFS_SESSION_ARMED, 0,
-                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return 0;
+            __atomic_store_n(&latch->state, FPKG_PFS_SESSION_ARMED,
+                             __ATOMIC_RELEASE);
             if(armed_td)
                 *armed_td = td;
             return 1;
-        }
-        if(!owner)
-        {
-            uint64_t expected = 0;
-            if(__atomic_compare_exchange_n(&latch->td,
-                                           &expected, td, 0,
-                                           __ATOMIC_ACQ_REL,
-                                           __ATOMIC_ACQUIRE))
-            {
-                __atomic_store_n(&latch->state, FPKG_PFS_SESSION_ARMED,
-                                 __ATOMIC_RELEASE);
-                if(armed_td)
-                    *armed_td = td;
-                return 1;
-            }
         }
     }
     return 0;
@@ -1414,9 +1434,9 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
              * the real secure module writes.  They are stable across the
              * supported kernels even when the caller keeps the corresponding
              * virtual pointers in different (or optional) registers. */
-            int fih_range_valid = is_dmem_range(req[6], FPKG_FIH_SIZE);
-            int sblock_range_valid = is_dmem_range(req[7], 0x3000);
-            int icv_range_valid = is_dmem_range(req[4], FPKG_FIH_SIZE);
+            int fih_range_valid = uelf_dmem_range_valid(req[6], FPKG_FIH_SIZE);
+            int sblock_range_valid = uelf_dmem_range_valid(req[7], 0x3000);
+            int icv_range_valid = uelf_dmem_range_valid(req[4], FPKG_FIH_SIZE);
             if(!fih_range_valid)
                 fpkg_request_malformed |= 1ull << 0;
             if(!sblock_range_valid)
@@ -1517,6 +1537,8 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
         }
         else
         {
+            if(!uelf_dmem_range_valid(req[3], 0x380))
+                return 0;
             memcpy(&pfs_mode, DMEM+req[3]+0x1c, sizeof(pfs_mode));
         }
         if(!mode_error && fpkg_abi
@@ -1701,10 +1723,9 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
         if(is_fpkg_verify_image)
             return 0;
 
-        uint64_t p_eekpfs = 0;
-        memcpy(&p_eekpfs, DMEM+req[2]+32, 8);
         uint8_t eekpfs[256] = {0};
-        memcpy(eekpfs, DMEM+p_eekpfs, 256);
+        if(!copy_legacy_eekpfs(eekpfs, req[2]))
+            return 0;
         uint8_t crypt_seed[16];
         memcpy(crypt_seed, DMEM+req[3]+0x370, 16);
         uint8_t ek[32] = {}, sk[32] = {};

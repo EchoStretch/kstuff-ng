@@ -52,7 +52,7 @@ __attribute__((noinline)) int virt2phys(uint64_t addr, uint64_t* phys,
     uint64_t pml = cr3_phys;
     for(int i = 39; i >= 12; i -= 9)
     {
-        if(pml >= ((1ull << 39) - (1ull << 12))) //dmem mapping size
+        if(pml > ((1ull << 39) - (1ull << 12))) //dmem mapping size
         {
             METRIC_INC(virt2phys_failures);
             log_word(0xdead0000dead0000);
@@ -72,6 +72,13 @@ __attribute__((noinline)) int virt2phys(uint64_t addr, uint64_t* phys,
         {
             uint64_t addr1 = next_pml & ((1ull << 52) - (1ull << i));
             addr1 |= addr & ((1ull << i) - 1);
+            /* A present leaf can map physical memory outside our DMEM aperture. */
+            if(addr1 >= (1ull << 39))
+            {
+                METRIC_INC(virt2phys_failures);
+                METRIC_TIME(virt2phys_cycles_total, virt2phys_cycles_max, start_cycles);
+                return 0;
+            }
             *phys = addr1;
             *phys_limit = (addr1 | ((1ull << i) - 1)) + 1;
             METRIC_TIME(virt2phys_cycles_total, virt2phys_cycles_max, start_cycles);

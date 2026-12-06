@@ -38,8 +38,6 @@ static int patch_app_db_tables(sqlite3* db)
         }
         if(result == SQLITE_OK)
             result = sqlite3_exec(db, "commit;", NULL, NULL, NULL);
-        if(result != SQLITE_OK)
-            (void)sqlite3_exec(db, "rollback;", NULL, NULL, NULL);
     }
     sqlite3_free_table(tables);
     return result;
@@ -51,10 +49,15 @@ int patch_app_db(void)
     int result = sqlite3_open_v2("/system_data/priv/mms/app.db", &db,
                                SQLITE_OPEN_READWRITE, NULL);
     if(result == SQLITE_OK)
+    {
+        (void)sqlite3_busy_timeout(db, 5000);
         result = patch_app_db_tables(db);
+    }
     if(result != SQLITE_OK)
         fprintf(stderr, "app.db patch failed (SQLite %d): %s\n", result,
-                db ? sqlite3_errmsg(db) : "cannot allocate database handle");
+                db && sqlite3_errcode(db) == result
+                    ? sqlite3_errmsg(db) : sqlite3_errstr(result));
+    /* Closing this private connection rolls back any uncommitted changes. */
     int close_result = sqlite3_close(db);
     return result == SQLITE_OK && close_result == SQLITE_OK ? 0 : -1;
 }

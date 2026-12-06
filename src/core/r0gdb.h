@@ -1,6 +1,33 @@
 #pragma once
 #include <sys/types.h>
-#include "../gdb_stub/trap_state.h"
+
+struct regs
+{
+    unsigned long long rax;
+    unsigned long long rbx;
+    unsigned long long rcx;
+    unsigned long long rdx;
+    unsigned long long rsi;
+    unsigned long long rdi;
+    unsigned long long rbp;
+    unsigned long long rsp;
+    unsigned long long r8;
+    unsigned long long r9;
+    unsigned long long r10;
+    unsigned long long r11;
+    unsigned long long r12;
+    unsigned long long r13;
+    unsigned long long r14;
+    unsigned long long r15;
+    unsigned long long rip;
+    unsigned int eflags;
+    unsigned int cs;
+    unsigned int ss;
+    unsigned int ds;
+    unsigned int es;
+    unsigned int fs;
+    unsigned int gs;
+};
 
 /* krw utils */
 
@@ -16,63 +43,17 @@ ssize_t copyin(uint64_t dst, const void* src, size_t count);
 //call before everything
 int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d);
 
-//set up for interactive gdb; returns zero on success
-int r0gdb_setup(int do_swapgs);
-
-//run in kernel with the provided registers
-void run_in_kernel(struct regs*);
-
-//set up for trace capture
-int r0gdb_trace(size_t trace_size);
-
-//set up for instrumentation
-int r0gdb_instrument(size_t trace_size);
-
-//restore IDT entries and TSS IST stacks patched by r0gdb_setup
+//restore IDT entries and TSS IST stacks patched during instrumentation
 void r0gdb_cleanup(void);
 
-//call from kernel gdb to exit
-void r0gdb_exit(void);
-
-//call to enter kernel gdb
-void r0gdb(void);
-
-//rdmsr & wrmsr (after r0gdb_setup only)
+//rdmsr & wrmsr (after instrumentation is initialized)
 uint64_t r0gdb_rdmsr(uint32_t ecx);
 void r0gdb_wrmsr(uint32_t ecx, uint64_t value);
 
-//debug registers r/w (after r0gdb_setup only)
-void r0gdb_read_dbregs(uint64_t* out);
-uint64_t r0gdb_read_dbreg(int which);
-void r0gdb_write_dbregs(uint64_t* out);
-void r0gdb_write_dbreg(int which, uint64_t value);
-
-//cr3 r/w (after r0gdb_setup only)
+//read CR3 (after instrumentation is initialized)
 uint64_t r0gdb_read_cr3(void);
-void r0gdb_write_cr3(uint64_t value);
-
-//netcat captured trace to specified ip & port
-int r0gdb_open_socket(const char* ipaddr, int port);
-int r0gdb_sendall(int sock, const void* data, size_t sz);
-int r0gdb_sendfile(int fd1, int fd2);
-int r0gdb_trace_send(const char* ipaddr, int port);
-
-//clear captured trace
-void r0gdb_trace_reset(void);
 
 /* utils */
-
-//mprotect with disabled permission checks
-int mprotect20(void* addr, size_t sz, int prot);
-
-//mmap with map_self
-void* mmap20(void* addr, size_t sz, int prot, int flags, int fd, off_t offset);
-
-//get_self_auth_info that works
-int get_self_auth_info_20(const char* path, void* buf);
-
-//mdbg_call that works
-int mdbg_call_20(void* a, void* b, void* c);
 
 //kernel function call
 uint64_t r0gdb_kfncall(uint64_t kfn, ...);
@@ -84,14 +65,3 @@ uint64_t r0gdb_kmalloc(size_t sz);
 uint32_t r0gdb_get_fw_version(void);
 
 uint64_t r0gdb_find_syscall_cfi_table_jmp_int3_addr(void);
-
-/* internals */
-
-extern uint64_t kstack;
-extern uint64_t kframe;
-extern uint64_t uretframe;
-
-extern uint64_t trace_base;
-extern uint64_t trace_start;
-extern uint64_t trace_end;
-extern void(*trace_prog)(uint64_t*);

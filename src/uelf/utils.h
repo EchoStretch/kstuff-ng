@@ -24,6 +24,13 @@ extern char dmem[];
 #define DMEM dmem
 #define FWVER ((uint64_t)(uintptr_t)fwver)
 
+static inline int uelf_dmem_range_valid(uint64_t address, uint64_t size)
+{
+    const uint64_t dmem_size = 1ull << 39;
+    return size && address >= 0x1000 && address < dmem_size &&
+           size <= dmem_size - address;
+}
+
 int virt2phys(uint64_t addr, uint64_t* phys, uint64_t* phys_limit);
 int copy_from_kernel(void* dst, uint64_t src, uint64_t sz);
 int copy_to_kernel(uint64_t dst, const void* src, uint64_t sz);

@@ -44,22 +44,20 @@ static struct kstuff_ioctl_com_entry* find_tracked_ioctl_com_entry(uint64_t com)
 
 static struct kstuff_ioctl_com_entry* find_or_add_ioctl_com_entry_locked(uint64_t com)
 {
-    struct kstuff_ioctl_com_entry* empty = NULL;
-
+    if(!com)
+        return NULL;
     for(size_t i = 0; i < SHARED_IOCTL_COM_TRACK_CAP; i++)
     {
         struct kstuff_ioctl_com_entry* entry = &shared_area.ioctl_com_table.entries[i];
         if(entry->com == com)
             return entry;
-        if(!entry->com && !empty)
-            empty = entry;
-    }
-
-    if(empty)
-    {
-        memset(empty, 0, sizeof(*empty));
-        __atomic_store_n(&empty->com, com, __ATOMIC_RELEASE);
-        return empty;
+        if(!entry->com)
+        {
+            /* Entries are appended once; publish the first hit before the key. */
+            __atomic_store_n(&entry->total_hits, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&entry->com, com, __ATOMIC_RELEASE);
+            return entry;
+        }
     }
 
     shared_area.ioctl_com_table.overflows++;
@@ -69,8 +67,18 @@ static struct kstuff_ioctl_com_entry* find_or_add_ioctl_com_entry_locked(uint64_
 static void snapshot_ioctl_com_table(struct kstuff_ioctl_com_table* out)
 {
     spin_lock_u64(&shared_area.ioctl_com_table.write_lock);
-    memcpy(out, &shared_area.ioctl_com_table, sizeof(*out));
     out->write_lock = 0;
+    out->overflows = shared_area.ioctl_com_table.overflows;
+    for(size_t i = 0; i < SHARED_IOCTL_COM_TRACK_CAP; i++)
+    {
+        const struct kstuff_ioctl_com_entry* src = &shared_area.ioctl_com_table.entries[i];
+        struct kstuff_ioctl_com_entry* dst = &out->entries[i];
+        dst->com = src->com;
+        dst->total_hits = __atomic_load_n(&src->total_hits, __ATOMIC_RELAXED);
+        dst->emulated_hits = src->emulated_hits;
+        dst->cmd5_hits = src->cmd5_hits;
+        dst->cmd6_hits = src->cmd6_hits;
+    }
     spin_unlock_u64(&shared_area.ioctl_com_table.write_lock);
 }
 
@@ -104,9 +112,19 @@ void log_word(uint64_t word)
 {
     uint64_t seq = __atomic_fetch_add(&shared_area.word_log.next_seq, 1, __ATOMIC_RELAXED);
     struct kstuff_word_log_entry* entry = &shared_area.word_log.entries[seq % SHARED_LOG_WORD_CAP];
-    __atomic_store_n(&entry->seq, 0, __ATOMIC_RELAXED);
-    entry->word = word;
-    __atomic_store_n(&entry->seq, seq + 1, __ATOMIC_RELEASE);
+    uint64_t published_seq = seq + 1;
+    uint64_t seen = __atomic_load_n(&entry->seq, __ATOMIC_ACQUIRE);
+    for(;;)
+    {
+        /* Never let an older reservation overwrite a newer entry. */
+        if(seen == UINT64_MAX || seen >= published_seq)
+            return;
+        if(__atomic_compare_exchange_n(&entry->seq, &seen, UINT64_MAX, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    __atomic_store_n(&entry->word, word, __ATOMIC_RELAXED);
+    __atomic_store_n(&entry->seq, published_seq, __ATOMIC_RELEASE);
     METRIC_INC(log_word_writes);
 }
 
@@ -143,8 +161,6 @@ void observe_ioctl_com_emulated(uint64_t com, uint32_t cmd)
     struct kstuff_ioctl_com_entry* entry = find_or_add_ioctl_com_entry_locked(com);
     if(entry)
     {
-        if(!entry->total_hits)
-            entry->total_hits = 1;
         entry->emulated_hits++;
         if(cmd == 5)
             entry->cmd5_hits++;
@@ -201,7 +217,7 @@ static int virt2phys_untracked(uint64_t addr, uint64_t* phys, uint64_t* phys_lim
     uint64_t pml = cr3_phys;
     for(int i = 39; i >= 12; i -= 9)
     {
-        if(pml >= ((1ull << 39) - (1ull << 12)))
+        if(pml > ((1ull << 39) - (1ull << 12)))
             return 0;
         uint64_t next_pml = *(uint64_t*)(DMEM + pml + ((addr & (0x1ffull << i)) >> (i - 3)));
         if(!(next_pml & 1))
@@ -210,6 +226,8 @@ static int virt2phys_untracked(uint64_t addr, uint64_t* phys, uint64_t* phys_lim
         {
             uint64_t addr1 = next_pml & ((1ull << 52) - (1ull << i));
             addr1 |= addr & ((1ull << i) - 1);
+            if(addr1 >= (1ull << 39))
+                return 0;
             *phys = addr1;
             *phys_limit = (addr1 | ((1ull << i) - 1)) + 1;
             return 1;
@@ -246,24 +264,22 @@ static void snapshot_metrics(struct kstuff_metrics* out)
         dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
 }
 
-static void snapshot_word_log_entry(struct kstuff_word_log_entry* out, size_t idx)
+static void snapshot_word_log_entry(struct kstuff_word_log_entry* out, size_t idx,
+                                    uint64_t next_seq)
 {
-    for(;;)
+    struct kstuff_word_log_entry* entry = &shared_area.word_log.entries[idx];
+    out->seq = 0;
+    out->word = 0;
+    uint64_t seq = __atomic_load_n(&entry->seq, __ATOMIC_ACQUIRE);
+    /* A reused slot may belong to a different turn of the ring. */
+    if(!seq || seq == UINT64_MAX || seq > next_seq || next_seq - seq >= SHARED_LOG_WORD_CAP)
+        return;
+    uint64_t word = __atomic_load_n(&entry->word, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(__atomic_load_n(&entry->seq, __ATOMIC_RELAXED) == seq)
     {
-        uint64_t seq1 = __atomic_load_n(&shared_area.word_log.entries[idx].seq, __ATOMIC_ACQUIRE);
-        if(!seq1)
-        {
-            out->seq = 0;
-            out->word = 0;
-            return;
-        }
-        out->word = shared_area.word_log.entries[idx].word;
-        uint64_t seq2 = __atomic_load_n(&shared_area.word_log.entries[idx].seq, __ATOMIC_ACQUIRE);
-        if(seq1 == seq2)
-        {
-            out->seq = seq2;
-            return;
-        }
+        out->seq = seq;
+        out->word = word;
     }
 }
 
@@ -271,27 +287,16 @@ static void snapshot_word_log(struct kstuff_word_log* out)
 {
     out->next_seq = __atomic_load_n(&shared_area.word_log.next_seq, __ATOMIC_ACQUIRE);
     for(size_t i = 0; i < SHARED_LOG_WORD_CAP; i++)
-        snapshot_word_log_entry(&out->entries[i], i);
+        snapshot_word_log_entry(&out->entries[i], i, out->next_seq);
 }
 
 static void snapshot_msg_log(struct kstuff_msg_log* out)
 {
-    for(;;)
-    {
-        if(__atomic_load_n(&shared_area.msg_log.write_lock, __ATOMIC_ACQUIRE))
-        {
-            log_spin_pause();
-            continue;
-        }
-        uint64_t seq1 = __atomic_load_n(&shared_area.msg_log.next_seq, __ATOMIC_ACQUIRE);
-        memcpy(out->bytes, shared_area.msg_log.bytes, sizeof(out->bytes));
-        if(!__atomic_load_n(&shared_area.msg_log.write_lock, __ATOMIC_ACQUIRE))
-        {
-            out->write_lock = 0;
-            out->next_seq = seq1;
-            return;
-        }
-    }
+    spin_lock_u64(&shared_area.msg_log.write_lock);
+    out->next_seq = shared_area.msg_log.next_seq;
+    memcpy(out->bytes, shared_area.msg_log.bytes, sizeof(out->bytes));
+    out->write_lock = 0;
+    spin_unlock_u64(&shared_area.msg_log.write_lock);
 }
 
 int copy_shared_area_snapshot(uint64_t dst, uint64_t sz)

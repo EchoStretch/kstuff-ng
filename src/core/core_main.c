@@ -7,13 +7,12 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <stdio.h>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <stdbool.h>
 #include <string.h>
 #include "r0gdb.h"
 #include "offsets.h"
-#include "dbg.h"
+#include "libkernel_getpid.h"
 #include "structs.h"
 #include "shared_area.h"
 #include "../../include/utils.h"
@@ -27,19 +26,7 @@
 
 __attribute__((noreturn)) void die(int line)
 {
-    char buf[64] = "problem encountered on main.c line ";
-    char* p = buf;
-    while(*p)
-        p++;
-    int q = 1;
-    while(line / 10 > q)
-        q *= 10;
-    while(q)
-    {
-        *p++ = '0' + (line / q) % 10;
-        q /= 10;
-    }
-    notify(buf);
+    notify("problem encountered on core_main.c line %d", line);
     r0gdb_cleanup();
     asm volatile("ud2");
     __builtin_unreachable();
@@ -86,6 +73,27 @@ static void kmemzero(void* dst, size_t sz)
     }
 }
 
+static void copyin_chunks_or_die(uint64_t dst, const void* src,
+                                 size_t size, size_t chunk_size)
+{
+    const char* bytes = src;
+    while(size)
+    {
+        size_t chunk = size < chunk_size ? size : chunk_size;
+        if(copyin(dst, bytes, chunk) != (ssize_t)chunk)
+            die();
+        dst += chunk;
+        bytes += chunk;
+        size -= chunk;
+    }
+}
+
+static void copyin_page_or_die(uint64_t dst, const uint64_t page[512])
+{
+    if(copyin(dst, page, 4096) != 4096)
+        die();
+}
+
 #define kmalloc my_kmalloc
 
 static uint64_t mem_blocks[8];
@@ -105,8 +113,16 @@ static void kmalloc_add_block(size_t min_size)
     {
         if(mem_blocks[i] || mem_blocks[i+1])
             continue;
-        while(!mem_blocks[i])
+        /* The kernel allocator uses M_NOWAIT. Do not spin forever if memory
+         * pressure prevents this pool from being allocated. */
+        for(int attempt = 0; attempt < 32 && !mem_blocks[i]; attempt++)
+        {
             mem_blocks[i] = r0gdb_kmalloc(block_size);
+            if(!mem_blocks[i])
+                usleep(1000);
+        }
+        if(!mem_blocks[i])
+            die();
         mem_blocks[i+1] = mem_blocks[i] + block_size;
         return;
     }
@@ -322,16 +338,17 @@ static uint64_t virt2phys_or_die(uintptr_t addr, uint64_t* phys_limit, uint64_t 
     return phys;
 }
 
-static void build_uelf_pml1(uint64_t pml1_virt, uint64_t user_start, uint64_t user_end, uint64_t dmap, uint64_t cr3)
+static void build_uelf_pml1(uint64_t pml1[512], uint64_t user_start,
+                            uint64_t user_end, uint64_t dmap, uint64_t cr3)
 {
     uint64_t phys = 0;
     uint64_t phys_end = 0;
     uint64_t vaddr = user_start;
     for(uint64_t i = 0; vaddr < user_end; i++, vaddr += 4096)
     {
-        if(vaddr >= phys_end)
+        if(phys >= phys_end)
             phys = virt2phys_or_die(vaddr, &phys_end, dmap, cr3);
-        copyin(pml1_virt+8*i, &(uint64_t[1]){phys | 7}, 8);
+        pml1[i] = phys | 7;
         phys += 4096;
     }
 }
@@ -423,7 +440,7 @@ enum { UELF_SHARED_AREA_OFFSET = 0x1f0000 };
  * pages, so translating only its first byte and adding offsets can corrupt an
  * unrelated page. Map every backing page explicitly into each uelf CR3.
  */
-static void build_uelf_shared_area_mapping(uint64_t pml1_virt,
+static void build_uelf_shared_area_mapping(uint64_t pml1[512],
                                            uint64_t kernel_address,
                                            uint64_t user_address,
                                            uint64_t uelf_virt_base,
@@ -442,8 +459,7 @@ static void build_uelf_shared_area_mapping(uint64_t pml1_virt,
     {
         uint64_t phys = virt2phys_or_die(kernel_address + offset, 0,
                                         dmap, cr3);
-        copyin(pml1_virt + 8 * (pte + offset / 4096),
-               &(uint64_t[1]){phys | 7}, 8);
+        pml1[pte + offset / 4096] = phys | 7;
     }
 }
 
@@ -462,33 +478,48 @@ void build_uelf_cr3(uint64_t uelf_cr3, void* uelf_base[2],
     };
     const uint64_t user_page = X86_PG_V | X86_PG_RW | X86_PG_U;
     const uint64_t user_large_page = user_page | X86_PG_PS;
-    static char zeros[4096];
     uint64_t user_start = (uint64_t)uelf_base[0];
     uint64_t user_end = (uint64_t)uelf_base[1];
     if((uelf_virt_base & 0x1fffff)
     || (dmap_virt_base & ((1ull << 39) - 1))
     || user_end - user_start > UELF_SHARED_AREA_OFFSET)
         die();
+    uint64_t page[512] = {0};
     uint64_t pml4_virt = uelf_cr3;
-    copyin(pml4_virt, zeros, 4096);
-    kmemcpy((void*)(pml4_virt+2048), (void*)(dmap+cr3+2048), 2048);
+    /* Read the current kernel mappings on every build. The kernel CR3 and
+     * shared-area backing pages must not be cached across invocations. */
+    if(copyout(page + 256, dmap + cr3 + 2048, 2048) != 2048)
+        die();
     uint64_t pml3_virt = uelf_cr3 + 4096;
     uint64_t pml3_dmap = uelf_cr3 + 16384; //user-accessible direct mapping of physical memory
-    copyin(pml4_virt + 8 * ((uelf_virt_base >> 39) & 511), &(uint64_t[1]){virt2phys_or_die(pml3_virt, 0, dmap, cr3) | user_page}, 8);
-    copyin(pml4_virt + 8 * ((dmap_virt_base >> 39) & 511), &(uint64_t[1]){virt2phys_or_die(pml3_dmap, 0, dmap, cr3) | user_page}, 8);
-    copyin(pml3_virt, zeros, 4096);
+    page[(uelf_virt_base >> 39) & 511] =
+        virt2phys_or_die(pml3_virt, 0, dmap, cr3) | user_page;
+    page[(dmap_virt_base >> 39) & 511] =
+        virt2phys_or_die(pml3_dmap, 0, dmap, cr3) | user_page;
+    copyin_page_or_die(pml4_virt, page);
+
+    memset(page, 0, sizeof(page));
     uint64_t pml2_virt = uelf_cr3 + 8192;
-    copyin(pml3_virt + 8 * ((uelf_virt_base >> 30) & 511), &(uint64_t[1]){virt2phys_or_die(pml2_virt, 0, dmap, cr3) | user_page}, 8);
-    copyin(pml2_virt, zeros, 4096);
+    page[(uelf_virt_base >> 30) & 511] =
+        virt2phys_or_die(pml2_virt, 0, dmap, cr3) | user_page;
+    copyin_page_or_die(pml3_virt, page);
+
+    memset(page, 0, sizeof(page));
     uint64_t pml1_virt = uelf_cr3 + 12288;
-    copyin(pml2_virt + 8 * ((uelf_virt_base >> 21) & 511), &(uint64_t[1]){virt2phys_or_die(pml1_virt, 0, dmap, cr3) | user_page}, 8);
-    copyin(pml1_virt, zeros, 4096);
-    build_uelf_pml1(pml1_virt, user_start, user_end, dmap, cr3);
-    build_uelf_shared_area_mapping(pml1_virt, shared_area_kernel,
+    page[(uelf_virt_base >> 21) & 511] =
+        virt2phys_or_die(pml1_virt, 0, dmap, cr3) | user_page;
+    copyin_page_or_die(pml2_virt, page);
+
+    memset(page, 0, sizeof(page));
+    build_uelf_pml1(page, user_start, user_end, dmap, cr3);
+    build_uelf_shared_area_mapping(page, shared_area_kernel,
                                    shared_area_user, uelf_virt_base,
                                    dmap, cr3);
+    copyin_page_or_die(pml1_virt, page);
+
     for(uint64_t i = 0; i < 512; i++)
-        copyin(pml3_dmap+8*i, &(uint64_t[1]){(i<<30) | user_large_page}, 8);
+        page[i] = (i << 30) | user_large_page;
+    copyin_page_or_die(pml3_dmap, page);
 }
 
 int find_proc(const char* name)
@@ -498,11 +529,10 @@ int find_proc(const char* name)
         size_t sz = 1096;
         int key[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
         char buf[1097] = {0};
-        sysctl(key, 4, buf, &sz, 0, 0);
-        const char* a = buf + 447;
-        const char* b = name;
-        while(*a && *a++ == *b++);
-        if(!*a && !*b)
+        if(sysctl(key, 4, buf, &sz, 0, 0) != 0 || sz <= 447)
+            continue;
+        buf[sz < sizeof(buf) ? sz : sizeof(buf) - 1] = '\0';
+        if(!strcmp(buf + 447, name))
             return pid;
     }
     return -1;
@@ -572,7 +602,11 @@ struct shellcore_patch
 #include "shellcore_patches/1_00.h"
 #include "shellcore_patches/1_01.h"
 #include "shellcore_patches/1_02.h"
+#include "shellcore_patches/1_05.h"
+#include "shellcore_patches/1_10.h"
+#include "shellcore_patches/1_11.h"
 #include "shellcore_patches/1_12.h"
+#include "shellcore_patches/1_13.h"
 #include "shellcore_patches/1_14.h"
 #include "shellcore_patches/2_00.h"
 #include "shellcore_patches/2_20.h"
@@ -646,46 +680,6 @@ static void relocate_shellcore_patches(struct shellcore_patch* patches, size_t n
     uint64_t start = (uint64_t)_start;
     for(size_t i = 0; i < n_patches; i++)
         patches[i].data += start - start_nonreloc;
-}
-
-uint64_t get_eh_frame_offset(const char* path)
-{
-    int fd = open(path, O_RDONLY);
-    if(!fd)
-        return 0;
-    unsigned long long shit[4];
-    if(read(fd, shit, sizeof(shit)) != sizeof(shit))
-    {
-        close(fd);
-        return 0;
-    }
-    off_t o2 = 0x20*((shit[3]&0xffff)+1);
-    lseek(fd, o2, SEEK_SET);
-    unsigned long long ehdr[8];
-    if(read(fd, ehdr, sizeof(ehdr)) != sizeof(ehdr))
-    {
-        close(fd);
-        return 0;
-    }
-    off_t phdr_offset = o2 + ehdr[4];
-    int nphdr = ehdr[7] & 0xffff;
-    unsigned long long eh_frame = 0;
-    lseek(fd, phdr_offset, SEEK_SET);
-    for(int i = 0; i < nphdr; i++)
-    {
-        unsigned long long phdr[7];
-        if(read(fd, phdr, sizeof(phdr)) != sizeof(phdr))
-        {
-            close(fd);
-            return 0;
-        }
-        unsigned long long addr = phdr[2];
-        int ptype = phdr[0] & 0xffffffff;
-        if(ptype == 0x6474e550)
-            eh_frame = addr;
-    }
-    close(fd);
-    return eh_frame;
 }
 
 bool if_exists(const char *path) {
@@ -820,13 +814,6 @@ extern int (*kstuff_dynlib_handle)(int pid, const char* name,
                                    uint32_t* handle);
 extern kstuff_shellcore_imports_fn kstuff_shellcore_imports;
 
-static const unsigned char shellcore_getpid_stub[] = {
-    0x48, 0xc7, 0xc0, 0x14, 0x00, 0x00, 0x00, /* mov eax, SYS_getpid */
-    0x49, 0x89, 0xca,                         /* mov r10, rcx */
-    0x0f, 0x05,                               /* syscall */
-    0x72, 0x01, 0xc3                          /* jc error; ret */
-};
-
 static int find_shellcore_blob_entry(const unsigned char* blob,
                                      size_t blob_size, uint64_t marker,
                                      size_t* entry_offset)
@@ -881,20 +868,18 @@ static int resolve_shellcore_syscall_trampoline(
                            / sizeof(libkernel_handles[0]); i++)
     {
         uint64_t address = kstuff_dynlib_resolve(
-            pid, libkernel_handles[i], "HoLVWNanBBc"); /* getpid */
-        if(address < 0x10000
-        || address >= 0x0000800000000000ull
-                      - sizeof(shellcore_getpid_stub))
+            pid, libkernel_handles[i], LIBKERNEL_GETPID_NID);
+        uintptr_t trampoline = libkernel_getpid_trampoline_address(address);
+        if(!trampoline)
             continue;
-        unsigned char code[sizeof(shellcore_getpid_stub)];
+        unsigned char code[sizeof(libkernel_getpid_stub)];
         if(phys_copyout(code, address, sizeof(code), dmap, cr3)
         && (lock_shellcore_range(pid, address, sizeof(code), locked)
             || phys_copyout(code, address, sizeof(code), dmap, cr3)))
             continue;
-        if(shellcore_bytes_equal(code, shellcore_getpid_stub,
-                                 sizeof(code)))
+        if(libkernel_getpid_stub_matches(code))
         {
-            *target = address + 7;
+            *target = trampoline;
             return 0;
         }
     }
@@ -1177,7 +1162,8 @@ static int install_shellcore_power_hooks(
     || shell_call > text_end - base - 8
     || shell_suspend_call > text_end - base - 9)
         return shellcore_fpkg_fail("FPKG power: callsites outside ShellCore text");
-    if(lock_shellcore_range(pid, site, sizeof(original_prologue), locked)
+    if(lock_shellcore_range(pid, site,
+                            sizeof(original_prologue) + sizeof(frame), locked)
     || phys_copyout(readback, site, sizeof(readback), dmap, cr3)
     || !shellcore_bytes_equal(readback, original_prologue,
                               sizeof(original_prologue)))
@@ -1381,7 +1367,11 @@ enum kit_type kit = get_kit_type();
     FW(100);
     FW(101);
     FW(102);
+    FW(105);
+    FW(110);
+    FW(111);
     FW(112);
+    FW(113);
     FW(114);
     FW(200);
     FW(220);
@@ -1456,53 +1446,60 @@ enum kit_type kit = get_kit_type();
     return patches;
 }
 
+/* In kit ShellCore text, find `mov r8d, 0x8094000b` near a preceding
+ * `call rel32`, then locate its `test eax, eax` followed by a short or
+ * near `je`. Replace only the test's two bytes (85 C0) with `xor eax, eax`
+ * (31 C0): this sets eax to zero and makes the following je take its
+ * zero-result branch. The scan is bounded to the text segment; the target
+ * page is locked before the physical write. No match leaves code untouched. */
 static int scan_and_patch_sbl_deact_expired2(
-    int pid, uint64_t shellcore_base, uint64_t dmap, uint64_t cr3)
+    int pid, uint64_t shellcore_base, uint64_t text_end,
+    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
-	uint64_t fwver = r0gdb_get_fw_version() >> 16;
-    const size_t CHUNK = 64 * 1024, OVERLAP = 128;
-    unsigned char* buf = mmap(0, CHUNK + OVERLAP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    const size_t CHUNK = 64 * 1024, CALL_LOOKBACK = 96;
+    if(text_end <= shellcore_base)
+        return -1;
+    size_t scan_size = text_end - shellcore_base;
+    if(scan_size > 32 * 1024 * 1024)
+        scan_size = 32 * 1024 * 1024;
+    unsigned char* buf = mmap(0, CHUNK,
+                              PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
     if (buf == MAP_FAILED) return -1;
 
     uint64_t target = 0;
-    for (size_t off = 0; off < 32 * 1024 * 1024 && !target; off += CHUNK) {
-        if (phys_copyout(buf, shellcore_base + off, CHUNK + OVERLAP, dmap, cr3)) continue;
+    for (size_t off = 0; off < scan_size && !target; off += CHUNK) {
+        size_t length = scan_size - off;
+        if(length > CHUNK)
+            length = CHUNK;
+        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+            continue;
 
-        for (size_t i = 0; i < CHUNK; i++) {
+        for (size_t i = 0; i + 5 < length; i++) {
 
             if (buf[i] != 0x41 || buf[i+1] != 0xB8 || buf[i+2] != 0x0B ||
                 buf[i+3] != 0x00 || buf[i+4] != 0x94 || buf[i+5] != 0x80)
                 continue;
 
-            for (size_t j = (i > 96 ? i - 96 : 0); j < i; j++) {
+            for (size_t j = (i > CALL_LOOKBACK ? i - CALL_LOOKBACK : 0);
+                 j < i; j++) {
                 if (buf[j] != 0xE8) continue;
-
-                if (fwver < 0x1300) {
-
-                    if (buf[j+5] == 0x85 && buf[j+6] == 0xC0 &&
-                        (buf[j+7] == 0x74 || (buf[j+7] == 0x0F && buf[j+8] == 0x84)))
-                    {
-                        target = shellcore_base + off + j + 5;
+                for (size_t k = 5; k < 24 && j + k + 2 < i; k++) {
+                    size_t at = j + k;
+                    if(buf[at] == 0x85 && buf[at + 1] == 0xC0 &&
+                       ((at + 4 <= i && buf[at + 2] == 0x74) ||
+                        (at + 8 <= i && buf[at + 2] == 0x0F &&
+                         buf[at + 3] == 0x84))) {
+                        target = shellcore_base + off + at;
                         break;
                     }
-                } else {
-
-                    for (size_t k = 5; k < 24 && j + k + 2 < i; k++) {
-                        if (buf[j+k] == 0x85 && buf[j+k+1] == 0xC0 &&
-                            (buf[j+k+2] == 0x74 ||
-                             (buf[j+k+2] == 0x0F && buf[j+k+3] == 0x84)))
-                        {
-                            target = shellcore_base + off + j + k;
-                            break;
-                        }
-                    }
-                    if (target) break;
                 }
+                if(target) break;
             }
             if (target) break;
         }
     }
-    munmap(buf, CHUNK + OVERLAP);
+    munmap(buf, CHUNK);
     if (!target) return 0;
 
     uint8_t cur[2];
@@ -1511,10 +1508,13 @@ static int scan_and_patch_sbl_deact_expired2(
     if (cur[0] != 0x85 || cur[1] != 0xC0) return 0;
 
     const uint8_t patch[2] = { 0x31, 0xC0 };
-    return phys_copyin(target, patch, 2, dmap, cr3) ? -1 : 0;
+    if(lock_shellcore_range(pid, target, sizeof(patch), locked) ||
+       phys_copyin(target, patch, sizeof(patch), dmap, cr3))
+        return -1;
+    return 0;
 }
 
-static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patches, uint64_t eh_frame_offset)
+static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patches)
 {
     shellcore_patch_failure = 0;
     if(n_patches && !patches)
@@ -1531,25 +1531,26 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
     if (remote_syscall(pid, SYS_dynlib_get_info_ex, 0, 0,
                        (uint64_t)&mod_info, 0, 0, 0))
         return -1;
-    uint64_t shellcore_base = mod_info.eh_frame_hdr_addr - eh_frame_offset;
+    if(!mod_info.segment_count)
+        return shellcore_fpkg_fail("fpkg scope: missing ShellCore text segment");
+    uint64_t shellcore_base = mod_info.segments[0].addr;
     if(install_fpkg_hook && (shellcore_base < 0x10000
     || shellcore_base >= 0x0000800000000000ull
-    || !mod_info.segment_count
-    || mod_info.segments[0].addr != shellcore_base
     || mod_info.segments[0].size < 6
     || mod_info.segments[0].size >= 0x0000800000000000ull
                                   - shellcore_base))
         return shellcore_fpkg_fail("fpkg scope: invalid ShellCore text segment");
-    uint64_t text_end = mod_info.segments[0].addr
-                      + mod_info.segments[0].size;
+    uint64_t text_end = shellcore_base + mod_info.segments[0].size;
     uint64_t cr3, dmap;
     if(get_proc_cr3(pid, &cr3, &dmap))
         return -1;
 
     struct shellcore_locked_pages locked = {0};
 
-    if(get_kit_type() != KIT_RETAIL)
-        scan_and_patch_sbl_deact_expired2(pid, shellcore_base, dmap, cr3);
+    if(get_kit_type() != KIT_RETAIL &&
+       scan_and_patch_sbl_deact_expired2(pid, shellcore_base, text_end,
+                                         dmap, cr3, &locked))
+        return shellcore_fpkg_fail("kit ShellCore patch failed");
 
     for(size_t i = 0; i < n_patches; i++)
     {
@@ -1567,11 +1568,6 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
         return -1;
     return 0;
 }
-
-#ifndef DEBUG
-#define dbg_enter()
-#define gdb_remote_syscall(...)
-#endif
 
 static inline uint64_t rdtsc(void)
 {
@@ -1606,14 +1602,12 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         return 1;
     }
     klog_printf("kstuff-ng: r0gdb_init ok, kekcall check\n");
-    uintptr_t getpid_symbol = (uintptr_t)(void *)&getpid;
-    if(getpid_symbol < 0x10000 ||
-       getpid_symbol >= 0x0000800000000000ULL - 7)
+    p_kekcall = libkernel_getpid_trampoline();
+    if(!p_kekcall)
     {
         klog_printf("kstuff-ng: invalid getpid syscall trampoline\n");
         return 1;
     }
-    p_kekcall = (void *)(getpid_symbol + 7);
     sdk_dynlib_init();
     klog_printf("kstuff-ng: libkernel kekcall gate=%p\n", p_kekcall);
     if(!kekcall(0, 0, 0, 0, 0, 0, 0xffffffff00000027))
@@ -1625,7 +1619,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     klog_printf("kstuff-ng: kekcall ok\n");
 
     size_t n_shellcore_patches;
-    uint64_t shellcore_eh_frame_offset = get_eh_frame_offset("/system/vsh/SceShellCore.elf");
     const struct shellcore_patch* shellcore_patches = get_shellcore_patches(&n_shellcore_patches);
     if(n_shellcore_patches && !shellcore_patches)
     {
@@ -1635,19 +1628,20 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
     uint64_t percpu_ist4[NCPUS];
     for(int cpu = 0; cpu < NCPUS; cpu++)
-        copyout(&percpu_ist4[cpu], TSS(cpu)+28+4*8, 8);
+        if(copyout(&percpu_ist4[cpu], TSS(cpu)+28+4*8, 8) != 8)
+            die();
     uint64_t int1_handler;
-    copyout(&int1_handler, IDT+16*1, 2);
-    copyout((char*)&int1_handler + 2, IDT+16*1+6, 6);
+    if(copyout(&int1_handler, IDT+16*1, 2) != 2 ||
+       copyout((char*)&int1_handler + 2, IDT+16*1+6, 6) != 6)
+        die();
     uint64_t int3_handler;
-    copyout(&int3_handler, IDT+16*3, 2);
-    copyout((char*)&int3_handler + 2, IDT+16*3+6, 6);
+    if(copyout(&int3_handler, IDT+16*3, 2) != 2 ||
+       copyout((char*)&int3_handler + 2, IDT+16*3+6, 6) != 6)
+        die();
     uint64_t int13_handler;
-    copyout(&int13_handler, IDT+16*13, 2);
-    copyout((char*)&int13_handler + 2, IDT+16*13+6, 6);
-    dbg_enter();
-    gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"allocating kernel memory... ", (uintptr_t)28);
-
+    if(copyout(&int13_handler, IDT+16*13, 2) != 2 ||
+       copyout((char*)&int13_handler + 2, IDT+16*13+6, 6) != 6)
+        die();
     uint64_t fwver = r0gdb_get_fw_version() >> 16;
 
 #ifdef USE_INT3_SYSCALL_HOOK
@@ -1671,7 +1665,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             int64_t syscall_cfi_table_jmp_int3_offset = offsets.syscall_cfi_table_jmp_int3 - kdata_base;
             char log[128];
             snprintf(log, sizeof(log), "syscall_cfi_table_jmp_int3 offset missing.\nPlease contribute this offset: %s0x%llx", (offsets.syscall_cfi_table_jmp_int3 > kdata_base) ? "+" : "-", (syscall_cfi_table_jmp_int3_offset > 0) ? syscall_cfi_table_jmp_int3_offset : -syscall_cfi_table_jmp_int3_offset);
-            notify(log);
+            notify("%s", log);
         }
     }
 #endif
@@ -1679,16 +1673,17 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     for(int i = 0; i < 0x300; i += 2)
         r0gdb_kmalloc(0x100);
     kmalloc_add_block(KMALLOC_CHUNK_SIZE);
-    gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\n", (uintptr_t)5);
     uint64_t comparison_table_base = (uint64_t)kmalloc(131072);
     uint64_t comparison_table = ((comparison_table_base - 1) | 65535) + 1;
     uint8_t* comparison_table_data = mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if(comparison_table_data == MAP_FAILED)
+        die();
     for(size_t i = 0; i < 256; i++)
         for(size_t j = 0; j < 256; j++)
             comparison_table_data[256*i+j] = 8*(1+(i>j)-(i<j));
-    //trying to copyin the whole 64k at once hangs here for some reason
-    for(size_t i = 0; i < 256; i++)
-        copyin(comparison_table+256*i, comparison_table_data+256*i, 256);
+    /* Keep each write within the known working 4 KiB pipe transfer limit. */
+    copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
+    munmap(comparison_table_data, 65536);
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
         shared_area_kernel = comparison_table - SHARED_AREA_SIZE;
@@ -1707,11 +1702,16 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
     uint64_t shadow_slot = (uint64_t)
         &((struct shared_area_layout*)shared_area_kernel)->fpkg_resume_shadow_kernel;
-    copyin(shadow_slot, &shadow_kernel, sizeof(shadow_kernel));
+    if(copyin(shadow_slot, &shadow_kernel, sizeof(shadow_kernel)) != sizeof(shadow_kernel))
+        die();
     uint64_t kernel_dmap = get_dmap_base();
     uint64_t kernel_cr3 = r0gdb_read_cr3();
-    uint64_t uelf_virt_base = (find_empty_pml4_index(0) << 39) | (-1ull << 48);
-    uint64_t dmem_virt_base = (find_empty_pml4_index(1) << 39) | (-1ull << 48);
+    uint64_t uelf_pml4 = find_empty_pml4_index(0);
+    uint64_t dmem_pml4 = find_empty_pml4_index(1);
+    if(uelf_pml4 == UINT64_MAX || dmem_pml4 == UINT64_MAX)
+        die();
+    uint64_t uelf_virt_base = (uelf_pml4 << 39) | (-1ull << 48);
+    uint64_t dmem_virt_base = (dmem_pml4 << 39) | (-1ull << 48);
     uint64_t shared_area_user = uelf_virt_base + UELF_SHARED_AREA_OFFSET;
 
     volatile int zero = 0; //hack to force runtime calculation of string pointers
@@ -1782,19 +1782,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t uelf_cr3s[NCPUS];
     for(int cpu = 0; cpu < NCPUS; cpu++)
     {
-        char buf[] = "loading on cpu ..\n";
-        if(cpu >= 10)
-        {
-            buf[15] = '1';
-            buf[16] = (cpu - 10) + '0';
-            gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)buf, (uintptr_t)18);
-        }
-        else
-        {
-            buf[15] = cpu + '0';
-            buf[16] = '\n';
-            gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)buf, (uintptr_t)17);
-        }
         values[pcpu_idx] = PCPU(cpu, fwver);
         values[uelf_cr3_idx] = 0;
         values[uelf_entry_idx] = 0;
@@ -1821,7 +1808,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         kelf_entries[cpu] = (uint64_t)entry;
     }
     r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
-    gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done loading\npatching idt... ", (uintptr_t)29);
 
     uint64_t iret = offsets.doreti_iret;
     kmemcpy((char*)(IDT+16*2), (char*)&iret, 2);
@@ -1852,7 +1838,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
 
     //kmemzero((char*)(IDT+16*1), 16);
-    gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\napplying kdata patches... ", (uintptr_t)31);
 
 #ifdef USE_INT3_SYSCALL_HOOK
     static const int syscalls_to_hook_for_ps4[] = {
@@ -1902,8 +1887,9 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         || shellcore_ps5_sv_table == MAP_FAILED || sud_ps5_sv_table == MAP_FAILED)
         die();
 
-    copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size);
-    copyout(ps5_sv_table, offsets.sysents, ps5_sv_table_size);
+    if(copyout(ps4_sv_table, offsets.sysents_ps4, ps4_sv_table_size) != ps4_sv_table_size ||
+       copyout(ps5_sv_table, offsets.sysents, ps5_sv_table_size) != ps5_sv_table_size)
+        die();
     
     for (int i = 0; i < num_syscalls_to_hook_for_ps4; i++)
     {
@@ -1945,34 +1931,30 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         die();
 
     // this locks up if copied in 1 go
-    for (int i = 0; i < ps4_sv_table_size; i += 0x1000)
-        copyin(fake_ps4_sv_table + i, ps4_sv_table + i, (i + 0x1000 > ps4_sv_table_size) ? (ps4_sv_table_size - i) : 0x1000);
+    copyin_chunks_or_die(fake_ps4_sv_table, ps4_sv_table,
+                         ps4_sv_table_size, 0x1000);
+    copyin_chunks_or_die(fake_ps5_sv_table, ps5_sv_table,
+                         ps5_sv_table_size, 0x1000);
+    copyin_chunks_or_die(fake_shellcore_ps5_sv_table, shellcore_ps5_sv_table,
+                         ps5_sv_table_size, 0x1000);
+    copyin_chunks_or_die(fake_sud_ps5_sv_table, sud_ps5_sv_table,
+                         ps5_sv_table_size, 0x1000);
 
-    for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
-        copyin(fake_ps5_sv_table + i, ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
-
-    for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
-        copyin(fake_shellcore_ps5_sv_table + i, shellcore_ps5_sv_table + i, (i + 0x1000 > ps5_sv_table_size) ? (ps5_sv_table_size - i) : 0x1000);
-
-    for (int i = 0; i < ps5_sv_table_size; i += 0x1000)
-    {
-        size_t chunk = (i + 0x1000 > ps5_sv_table_size)
-            ? (ps5_sv_table_size - i) : 0x1000;
-        if (copyin(fake_sud_ps5_sv_table + i, sud_ps5_sv_table + i, chunk)
-            != (ssize_t)chunk)
-            die();
-    }
+    munmap(ps4_sv_table, ps4_sv_table_size);
+    munmap(ps5_sv_table, ps5_sv_table_size);
+    munmap(shellcore_ps5_sv_table, ps5_sv_table_size);
     munmap(sud_ps5_sv_table, ps5_sv_table_size);
 
-    copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8);
-    copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8);
+    if(copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8) != 8 ||
+       copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8) != 8)
+        die();
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
     char* fake_sud_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     if (fake_shellcore_sysentvec == MAP_FAILED || fake_sud_sysentvec == MAP_FAILED)
         die();
 
-    if (copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500) != 0x500)
+    if(copyout(fake_shellcore_sysentvec, offsets.sysentvec, 0x500) != 0x500)
         die();
     memcpy(fake_sud_sysentvec, fake_shellcore_sysentvec, 0x500);
     *((uint64_t*)(fake_shellcore_sysentvec + sv_table)) = fake_shellcore_ps5_sv_table;
@@ -1982,14 +1964,16 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t fake_sysentvec_for_sud = (uint64_t)kmalloc(0x500);
     if (!fake_sysentvec_for_sud)
         die();
-    copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500);
-    if (copyin(fake_sysentvec_for_sud, fake_sud_sysentvec, 0x500) != 0x500)
+    if(copyin(fake_sysentvec_for_shellcore, fake_shellcore_sysentvec, 0x500) != 0x500)
+        die();
+    if(copyin(fake_sysentvec_for_sud, fake_sud_sysentvec, 0x500) != 0x500)
         die();
 
     uint64_t sud_sv_slot = (uint64_t)&((struct shared_area_layout*)shared_area_kernel)->sud_sysentvec;
     if (copyin(sud_sv_slot, &fake_sysentvec_for_sud,
                sizeof(fake_sysentvec_for_sud)) != sizeof(fake_sysentvec_for_sud))
         die();
+    munmap(fake_shellcore_sysentvec, 0x500);
     munmap(fake_sud_sysentvec, 0x500);
 
     int shellcore_pid = find_proc("SceShellCore");
@@ -2000,7 +1984,8 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     if (!shellcore_proc)
         die();
 
-    copyin(shellcore_proc + offsets.p_sysent, &fake_sysentvec_for_shellcore, 8);
+    if(copyin(shellcore_proc + offsets.p_sysent, &fake_sysentvec_for_shellcore, 8) != 8)
+        die();
 #else
     copyin(offsets.sysentvec + 14, &(const uint16_t[1]){0xdeb7}, 2); //native sysentvec
     copyin(offsets.sysentvec_ps4 + 14, &(const uint16_t[1]){0xdeb7}, 2); //ps4 sysentvec
@@ -2008,8 +1993,7 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     copyin(offsets.crypt_singleton_array + 11*8 + 2*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt xts
     copyin(offsets.crypt_singleton_array + 11*8 + 9*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt hmac
 
-    gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\npatching shellcore... ", (uintptr_t)27);
-    //restore the gdb_stub's SIGTRAP handler
+    // Restore the regular SIGTRAP handler after r0gdb tracing.
     struct sigaction sa;
     sigaction(SIGBUS, 0, &sa);
     sigaction(SIGTRAP, &sa, 0);
@@ -2019,30 +2003,22 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
     if (shellcore_patches)
     {
-        if (patch_shellcore(shellcore_patches,
-                            n_shellcore_patches,
-                            shellcore_eh_frame_offset))
+        if (patch_shellcore(shellcore_patches, n_shellcore_patches))
         {
-            notify(shellcore_patch_failure ? shellcore_patch_failure
+            notify("%s", shellcore_patch_failure ? shellcore_patch_failure
                                            : "failed to patch shellcore");
             if(fwver == 0x940 && get_kit_type() == KIT_RETAIL)
                 return 1;
         }
     }
 
-    gdb_remote_syscall("write", 3, 0, (uintptr_t)1, (uintptr_t)"done\n", (uintptr_t)5);
-#ifndef DEBUG
-
     const char *console_type = sceKernelIsDevKit() ? "Devkit" : 
                                sceKernelIsTestKit() ? "Testkit" : 
                                "Retail";
 
     char msg[128];
-    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.01\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, ArkSama and Fuuko",
+    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.04\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, ArkSama and Fuuko",
              (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
-    notify(msg);
-    return 0;
-#endif
-    asm volatile("ud2");
+    notify("%s", msg);
     return 0;
 }
