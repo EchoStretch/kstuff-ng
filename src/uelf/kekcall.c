@@ -345,4 +345,8 @@ fail_remote_syscall:
         }
         regs[RIP] = tail[8];
     }
+    else if(trap == 5)
+    {
+        sud_handle_copyout_trap(regs);
+    }
 }

@@ -9,6 +9,8 @@
 #include "utils.h"
 
 extern char syscall_after[];
+extern char doreti_iret[];
+extern char copyout[];
 extern char p_sysent[];
 extern char sysentvec[];
 
@@ -180,7 +182,7 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
 
     uint64_t allow_off = sud_dynlib_allow_offset(FWVER);
     if(!allow_off)
-        return ENOSYS;
+        return EOPNOTSUPP;
 
     uint64_t proc = sud_resolve_proc(td);
     uint32_t pid = 0;
@@ -193,7 +195,7 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
 
     uint64_t sud_sv = __atomic_load_n(&shared_area.sud_sysentvec, __ATOMIC_RELAXED);
     if(!sud_sv)
-        return ENOSYS;
+        return EOPNOTSUPP;
 
     uint64_t allow_end = allow_start + allow_len;
     int err = ENOMEM;
@@ -451,31 +453,38 @@ int try_dispatch_syscall_user(uint64_t* regs)
     if(slot.selector)
     {
         uint8_t sel = 0;
-        if(copy_from_kernel(&sel, slot.selector, sizeof(sel)))
+        if(copy_from_user_checked(&sel, slot.selector, sizeof(sel)))
             return sud_reject_syscall(regs);
         if(sel == 0)
             return 0;
     }
 
-    struct kstuff_sud_context ctx;
-    if(copy_from_kernel(&ctx, frame, 15 * sizeof(uint64_t)))
+    struct {
+        uint64_t saved_rip;
+        struct kstuff_sud_context ctx;
+    } user_frame;
+    _Static_assert(sizeof(user_frame) == sizeof(uint64_t) + sizeof(struct kstuff_sud_context),
+                   "unexpected SUD user frame layout");
+
+    if(copy_from_kernel(&user_frame.ctx, frame, 15 * sizeof(uint64_t)))
         return sud_reject_syscall(regs);
-    if(copy_u64_from_kernel(&ctx.rflags, frame + iret_eflags)
-    || copy_u64_from_kernel(&ctx.rsp, frame + iret_rsp))
+    if(copy_u64_from_kernel(&user_frame.ctx.rflags, frame + iret_eflags)
+    || copy_u64_from_kernel(&user_frame.ctx.rsp, frame + iret_rsp))
         return sud_reject_syscall(regs);
-    ctx.rip = tf_rip;
+    user_frame.ctx.rip = tf_rip;
+    user_frame.saved_rip = tf_rip;
 
     /* PS5 fast_syscall moves userland R10 (4th syscall arg) into tf_rcx and
      * writes the 0x515ca11 sentinel into tf_r10; restore standard x86-64 ABI. */
-    if(ctx.r10 == SUD_PS5_R10_SENTINEL)
-        ctx.r10 = ctx.rcx;
+    if(user_frame.ctx.r10 == SUD_PS5_R10_SENTINEL)
+        user_frame.ctx.r10 = user_frame.ctx.rcx;
 
-    if(!is_valid_user_addr(ctx.rsp))
+    if(!is_valid_user_addr(user_frame.ctx.rsp))
         return sud_reject_syscall(regs);
 
-    uint64_t ctx_addr = (ctx.rsp - 128 - sizeof(ctx)) & ~0xfull;
+    uint64_t ctx_addr = (user_frame.ctx.rsp - 128 - sizeof(user_frame.ctx)) & ~0xfull;
     uint64_t entry_rsp = ctx_addr - sizeof(uint64_t);
-    if(entry_rsp < SUD_USER_VA_MIN || entry_rsp >= ctx.rsp)
+    if(entry_rsp < SUD_USER_VA_MIN || entry_rsp >= user_frame.ctx.rsp)
         return sud_reject_syscall(regs);
 
     uint64_t p_pcb_flags = 0;
@@ -484,9 +493,53 @@ int try_dispatch_syscall_user(uint64_t* regs)
     || copy_u32_from_kernel(&pcb_flags_val, p_pcb_flags))
         return sud_reject_syscall(regs);
 
-    if(copy_to_kernel(ctx_addr, &ctx, sizeof(ctx))
-    || copy_to_kernel(entry_rsp, &tf_rip, sizeof(tf_rip)))
-        return sud_reject_syscall(regs);
+    /* Fast path: write directly when every destination PTE has P | R/W | U/S.
+     * Slow path: route through kernel copyout() so untouched demand-paged stack
+     * pages and COW mappings fault in properly while read-only/unmapped pages
+     * still fail with EFAULT. */
+    if(copy_to_user_checked(entry_rsp, &user_frame, sizeof(user_frame)))
+    {
+        struct sud_copyout_frame {
+            uint64_t ret_doreti;
+            uint64_t trap;
+            uint64_t pad0;
+            uint64_t pad1;
+            uint64_t frame;
+            uint64_t p_pcb_flags;
+            uint64_t pcb_flags_val;
+            uint64_t ctx_addr;
+            uint64_t entry_rsp;
+            uint64_t handler;
+            uint64_t orig_rdi;
+            uint64_t orig_rsp;
+            uint64_t orig_rip;
+            uint64_t saved_rip;
+            struct kstuff_sud_context ctx;
+        } cf = {
+            .ret_doreti = (uint64_t)doreti_iret,
+            .trap = MKTRAP(TRAP_KEKCALL, 5),
+            .pad0 = 0,
+            .pad1 = 0,
+            .frame = frame,
+            .p_pcb_flags = p_pcb_flags,
+            .pcb_flags_val = pcb_flags_val,
+            .ctx_addr = ctx_addr,
+            .entry_rsp = entry_rsp,
+            .handler = slot.handler,
+            .orig_rdi = user_frame.ctx.rdi,
+            .orig_rsp = user_frame.ctx.rsp,
+            .orig_rip = user_frame.ctx.rip,
+            .saved_rip = tf_rip,
+            .ctx = user_frame.ctx,
+        };
+        if(push_stack_checked(regs, &cf, sizeof(cf)))
+            return sud_reject_syscall(regs);
+        regs[RDI] = regs[RSP] + __builtin_offsetof(struct sud_copyout_frame, saved_rip);
+        regs[RSI] = entry_rsp;
+        regs[RDX] = sizeof(user_frame);
+        regs[RIP] = (uint64_t)copyout;
+        return 1;
+    }
 
     if(copy_u32_to_kernel(p_pcb_flags, pcb_flags_val | PCB_FULL_IRET))
         return sud_reject_syscall(regs);
@@ -494,9 +547,9 @@ int try_dispatch_syscall_user(uint64_t* regs)
     || copy_u64_to_kernel(frame + iret_rsp, entry_rsp)
     || copy_u64_to_kernel(frame + iret_rip, slot.handler))
     {
-        (void)copy_u64_to_kernel(frame + iret_rdi, ctx.rdi);
-        (void)copy_u64_to_kernel(frame + iret_rsp, ctx.rsp);
-        (void)copy_u64_to_kernel(frame + iret_rip, ctx.rip);
+        (void)copy_u64_to_kernel(frame + iret_rdi, user_frame.ctx.rdi);
+        (void)copy_u64_to_kernel(frame + iret_rsp, user_frame.ctx.rsp);
+        (void)copy_u64_to_kernel(frame + iret_rip, user_frame.ctx.rip);
         (void)copy_u32_to_kernel(p_pcb_flags, pcb_flags_val);
         return sud_reject_syscall(regs);
     }
@@ -505,4 +558,53 @@ int try_dispatch_syscall_user(uint64_t* regs)
     regs[RSP] += sizeof(uint64_t);
     regs[RIP] = (uint64_t)syscall_after;
     return 1;
+}
+
+void sud_handle_copyout_trap(uint64_t* regs)
+{
+    struct sud_copyout_tail {
+        uint64_t trap;
+        uint64_t pad0;
+        uint64_t pad1;
+        uint64_t frame;
+        uint64_t p_pcb_flags;
+        uint64_t pcb_flags_val;
+        uint64_t ctx_addr;
+        uint64_t entry_rsp;
+        uint64_t handler;
+        uint64_t orig_rdi;
+        uint64_t orig_rsp;
+        uint64_t orig_rip;
+        uint64_t saved_rip;
+        struct kstuff_sud_context ctx;
+    } tail;
+    if(pop_stack_checked(regs, &tail, sizeof(tail)))
+        return;
+
+    if((uint32_t)regs[RAX])
+    {
+        (void)sud_reject_syscall(regs);
+        return;
+    }
+
+    if(copy_u32_to_kernel(tail.p_pcb_flags, (uint32_t)tail.pcb_flags_val | PCB_FULL_IRET))
+    {
+        (void)sud_reject_syscall(regs);
+        return;
+    }
+    if(copy_u64_to_kernel(tail.frame + iret_rdi, tail.ctx_addr)
+    || copy_u64_to_kernel(tail.frame + iret_rsp, tail.entry_rsp)
+    || copy_u64_to_kernel(tail.frame + iret_rip, tail.handler))
+    {
+        (void)copy_u64_to_kernel(tail.frame + iret_rdi, tail.orig_rdi);
+        (void)copy_u64_to_kernel(tail.frame + iret_rsp, tail.orig_rsp);
+        (void)copy_u64_to_kernel(tail.frame + iret_rip, tail.orig_rip);
+        (void)copy_u32_to_kernel(tail.p_pcb_flags, (uint32_t)tail.pcb_flags_val);
+        (void)sud_reject_syscall(regs);
+        return;
+    }
+
+    regs[RAX] = (uint64_t)(int64_t)SUD_EJUSTRETURN;
+    regs[RSP] += sizeof(uint64_t);
+    regs[RIP] = (uint64_t)syscall_after;
 }
