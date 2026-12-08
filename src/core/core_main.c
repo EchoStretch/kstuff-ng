@@ -1976,13 +1976,5 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         }
     }
 
-    const char *console_type = sceKernelIsDevKit() ? "Devkit" : 
-                               sceKernelIsTestKit() ? "Testkit" : 
-                               "Retail";
-
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Welcome To Kstuff NG 1.04\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, ArkSama and Fuuko",
-             (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
-    notify("%s", msg);
     return 0;
 }

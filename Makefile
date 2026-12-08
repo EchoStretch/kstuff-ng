@@ -42,7 +42,7 @@ SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
 OBJS := $(SRC:.c=.o)
 OBJS += src/core/end_shim.o
 
-FREESTANDING := src/r0run.o src/core/shellcore_hooks/fpkg_mount_blob.o src/core/shellcore_hooks/fpkg_resume_blob.o
+FREESTANDING := src/r0run.o src/core/shellcore_hooks/fpkg_mount_blob.o src/core/shellcore_hooks/fpkg_resume_blob.o src/backpork_shellcore_bridge.o
 
 FPKG_BUILD := build/fpkg
 FPKG_MSGBUF_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
@@ -109,6 +109,9 @@ src/core/shellcore_hooks/fpkg_resume.bin: src/core/shellcore_hooks/fpkg_resume.a
 
 src/core/shellcore_hooks/fpkg_resume_blob.o: src/core/shellcore_hooks/fpkg_resume_blob.asm src/core/shellcore_hooks/fpkg_resume.bin
 	$(YASM) -f elf64 $< -o $@
+
+src/backpork_shellcore_bridge.o: src/backpork_shellcore_bridge.S include/backpork_shellcore_protocol_defs.h $(BUILD_CONFIG)
+	$(CC) $(CPPFLAGS) -c -o $@ $<
 
 $(FPKG_BUILD):
 	mkdir -p $@

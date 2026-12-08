@@ -61,9 +61,29 @@ __asm__(".text\n"
 static pthread_mutex_t g_fpkg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_patch_installed;
 static int g_fpkg_reboot_required;
+static int g_welcome_sent;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
 static kernel_event_flag_t g_resume_gate = -1;
+
+extern int sceKernelIsDevKit(void);
+extern int sceKernelIsTestKit(void);
+
+static int fpkg_get_security_flags(uint32_t *flags)
+{
+    if(!flags || !KERNEL_ADDRESS_SECURITY_FLAGS)
+        return -1;
+    return kernel_copyout(KERNEL_ADDRESS_SECURITY_FLAGS, flags,
+                          sizeof(*flags)) == (int32_t)sizeof(*flags) ? 0 : -1;
+}
+
+static int fpkg_set_security_flags(uint32_t flags)
+{
+    if(!KERNEL_ADDRESS_SECURITY_FLAGS)
+        return -1;
+    return kernel_copyin(&flags, KERNEL_ADDRESS_SECURITY_FLAGS,
+                         sizeof(flags)) == (int32_t)sizeof(flags) ? 0 : -1;
+}
 
 struct fpkg_resume_mount {
     uint64_t phase3_slot;
@@ -733,7 +753,6 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
     {
         if((kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
             klog_printf("kstuff-ng: fpkg: Installing FPKG patch. Please wait...\n");
-        notify("Installing FPKG patch. Please wait...");
         result = run_install_locked();
     }
     if(g_patch_installed
@@ -763,13 +782,30 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
             {
                 klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully (%u/%u).\n",
                             cycle, lane);
-                notify("FPKG patch installed successfully (%u/%u).", cycle, lane);
             }
             else
-            {
                 klog_printf("kstuff-ng: fpkg: FPKG patch installed successfully.\n");
-                notify("FPKG patch installed successfully.");
-            }
+        }
+    }
+
+    if(result == 0 && g_patch_installed && !state_changed &&
+       !ready_publish_failed)
+    {
+        if(!g_welcome_sent)
+        {
+            const uint32_t fwver = kernel_get_fw_version() >> 16;
+            const char *console_type = sceKernelIsDevKit() ? "Devkit" :
+                                       sceKernelIsTestKit() ? "Testkit" :
+                                       "Retail";
+            char message[160];
+            snprintf(message, sizeof(message),
+                     "Welcome To Kstuff NG 1.04\n"
+                     "PlayStation 5 FW: %x.%02x (%s)\n"
+                     "By EchoStretch, Drakmor, ArkSama and Fuuko",
+                     (unsigned int)(fwver >> 8),
+                     (unsigned int)(fwver & 0xff), console_type);
+            notify("%s", message);
+            g_welcome_sent = 1;
         }
     }
     pthread_mutex_unlock(&g_fpkg_mutex);
@@ -885,9 +921,9 @@ static int restore_sleep_security_flag(struct power_monitor_state *monitor)
         return 0;
     uint32_t flags = 0;
     kstuff_krw_lock();
-    int failed = kernel_get_secflags(&flags) ||
+    int failed = fpkg_get_security_flags(&flags) ||
                  ((flags & FPKG_SLEEP_SECURITY_FLAG) == 0 &&
-                  kernel_set_secflags(flags | FPKG_SLEEP_SECURITY_FLAG));
+                  fpkg_set_security_flags(flags | FPKG_SLEEP_SECURITY_FLAG));
     kstuff_krw_unlock();
     if(failed)
     {
@@ -909,11 +945,11 @@ static int clear_sleep_security_flag(struct power_monitor_state *monitor)
     uint32_t flags = 0;
     int clear_failed = 0;
     kstuff_krw_lock();
-    int read_failed = kernel_get_secflags(&flags);
+    int read_failed = fpkg_get_security_flags(&flags);
     if(!read_failed && (flags & FPKG_SLEEP_SECURITY_FLAG))
     {
         monitor->security_flag_restore_pending = 1;
-        clear_failed = kernel_set_secflags(flags & ~FPKG_SLEEP_SECURITY_FLAG);
+        clear_failed = fpkg_set_security_flags(flags & ~FPKG_SLEEP_SECURITY_FLAG);
     }
     kstuff_krw_unlock();
     if(read_failed)

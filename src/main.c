@@ -6,6 +6,8 @@
 #include <ps5/klog.h>
 
 #include "../include/r0gdb-bootstrap.h"
+#include "backpork.h"
+#include "backpork_shellcore.h"
 #include "fpkg/fpkg_manager.h"
 #include "shellui_patch.h"
 
@@ -18,6 +20,7 @@ int sceKernelSetProcessName(const char *name);
 
 int main(void)
 {
+    klog_printf("kstuff-ng: build-id=backpork-shellcore-20261208\n");
     sceKernelSetProcessName("kstuff.elf");
     payload_args_t* args = payload_get_args();
     if(!args)
@@ -61,6 +64,10 @@ int main(void)
         return 1;
     }
 
+    int backpork_shellcore_rv = backpork_shellcore_start();
+    klog_printf("kstuff-ng: backpork_shellcore_start -> %d\n",
+                backpork_shellcore_rv);
+
     if(args->payloadout && *args->payloadout == 0)
     {
         klog_printf("kstuff-ng: patching app db\n");
@@ -84,11 +91,13 @@ int main(void)
 
     if(fpkg_monitor_rv)
     {
+        int backpork_rv = backpork_start();
+        klog_printf("kstuff-ng: backpork_start fallback -> %d\n",
+                    backpork_rv);
         klog_printf("kstuff-ng: running FPKG power monitor on main thread\n");
         fpkg_manager_run_power_monitor();
     }
 
-    /* The SDK unloads payload code when main returns. Both workers live here. */
-    for(;;)
-        sleep(1);
+    backpork_run();
+    return 0;
 }
