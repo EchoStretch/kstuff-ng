@@ -1449,8 +1449,10 @@ void a53_transport_make_fpkg(struct fpkg_patch_transport *out, int fast_mode,
     out->read = callback_read;
     out->write = callback_write;
     out->read_many = g_batch ? read_many : NULL;
-    /* Start with the pair adapter. The FPKG frontend explicitly enables the
-     * wider grouped helper and its write limit after selecting its policy. */
+    /* Start with the pair adapter. The wider grouped helper
+     * (a53_transport_enable_grouped_fpkg) is kept as public API, but no
+     * in-tree caller enables it any more: the SDBGP path always writes in
+     * pairs and MSGBUF firmwares never use this transport's write path. */
     out->write_many_read_many = NULL;
     out->write_pair_read_pair = g_mixed_io ? write_pair_read_pair : NULL;
     /* Every pinned stock A53 image from 1.00 through 11.40 has exactly two
