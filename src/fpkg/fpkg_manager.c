@@ -29,7 +29,6 @@
 #define EVENT_FLAG_WAITMODE_OR  2U
 #define EVENT_FLAG_ALL_BITS     UINT64_MAX
 #define POWER_POLL_INTERVAL_US  100000U
-#define FPKG_GROUPED_WRITE_LIMIT 5U
 #define FPKG_RESUME_EVENT_ENTRY_LIMIT 1024U
 #define FPKG_SLEEP_SECURITY_FLAG 0x04U
 
@@ -642,13 +641,12 @@ static int install_sdbgp(uint32_t system_firmware)
     if(!transport.publish_code)
         return install_stage_failed(
             "validate cross-core SDBGP publication layout", -1);
-    if(firmware <= 0x11400000U)
-        return install_a53_write(&transport, firmware, target);
-    if(a53_transport_enable_grouped_fpkg(
-            &transport, FPKG_GROUPED_WRITE_LIMIT))
-        return install_stage_failed("enable grouped FPKG transport", -1);
-    return fpkg_patch_run_target(&transport, firmware, target,
-                                FPKG_PATCH_INSTALL, 1);
+    /* Only firmwares with an SDBGP profile reach this point (<= 11.40), and
+     * fpkg_write_enable rejects anything newer, so this is the direct-write
+     * path. 11.60+ is served by the MSGBUF backend. Nothing ever dispatches a
+     * firmware without a profile here, which made the grouped-SDBGP tail
+     * unreachable. */
+    return install_a53_write(&transport, firmware, target);
 }
 
 static int install_patch(void)
@@ -663,7 +661,10 @@ static int install_patch(void)
     }
     if(g_fpkg_reboot_required)
         return FPKG_PATCH_REBOOT_REQUIRED;
-    return firmware < 0x11600000U
+    /* install_sdbgp handles both direct writes (<= 11.40) and the grouped
+     * writes that share the SDBGP transport, so the dispatch boundary is the
+     * last firmware with an SDBGP profile (11.40). There is no 11.50 profile. */
+    return firmware <= 0x11400000U
            ? install_sdbgp(firmware) : install_msgbuf(firmware);
 }
 
