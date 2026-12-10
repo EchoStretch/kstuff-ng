@@ -25,7 +25,9 @@ denied. The swap is restored on the way out.
 1. `revoke("/dev/mp4/dump")` – drop stale grants.
 2. `open("/dev/mp4/dump", O_RDONLY)` + a `kqueue` `EVFILT_READ` watch.
 3. `ioctl(IOCTL_START = 0x800c410b, context)` starts a coredump session
-   (`context[0] = 12` selects the C2P command class `MP4_COREDUMP_CMD`).
+   (`context[0] = 12` is the observed request value; the C2P command class
+   `MP4_COREDUMP_CMD = 0x20303000` is a separate constant, used later to build
+   `GET_MSGBUF` subrequests via `coredump_command()`).
 4. Wait for the first coredump event (10 s).
 5. `ioctl(IOCTL_ALTER_STATE = 0x40184115, context)` and validate the reported
    phase bits (3, 7 or 15).
@@ -93,7 +95,7 @@ at 10 items / 0x100 per batch item.
 
 Responses are parsed by scanning for the `RES_*` counterpart and checking the
 sequence number, the returned address/size and the transferred count
-(`parse_read_response` `:148`, `parse_write_response` `:1021`). A malformed
+(`parse_read_response` `:983`, `parse_write_response` `:1021`). A malformed
 response is reported field by field (`:771-790`) and aborts the transaction.
 
 ## Lanes
@@ -102,7 +104,7 @@ Two logical lanes exist: `A53_CORE_LANE0` and `A53_CORE_LANE1`
 (`a53_transport.h:15`). Empirically **only lane0 executes the injected worker**;
 lane1 answers with the stock `GET_BACKTRACE` body. `invoke_backtrace_pair()`
 (`:2540`) therefore tries lane1 first, detects the stock response
-(`read_worker_deci_result() == 1`, `:2496`) and retries on lane0 — which is why
+(`read_worker_deci_result() == 1`, `:2466`) and retries on lane0 — which is why
 the log line `[!] GET_BACKTRACE stock response on lane1; retrying worker on
 lane0` is **normal**, not a failure.
 
@@ -112,12 +114,12 @@ Lane-scoped state is separate: lane1's MDSR lives at `ds + 0x80000` with VA
 ## MDSR
 
 The **MDSR** is the A53 message descriptor (magic `0xcbb3d18a1aa5daef`, found
-at `oberon + 0x600000`/`0x700000`, fields at `ds + 0x208`: `offset`, `size`,
-`last`, `count`). It describes the message buffer the A53 currently consumes,
+at `oberon + 0x600000`/`0x700000` — with `+0x780000` also required to match —
+fields at `ds + 0x208`: `offset`, `size`, `last`, `count`). It describes the message buffer the A53 currently consumes,
 so it must be **quiescent** before we repurpose it:
 
 - `a53_transport_msgbuf_wait_quiet()` (`:1903`) requires three consecutive
-  identical reads (10 ms poll, up to 15 reads) and rejects `count != 0`,
+  identical reads (1 s poll, up to 15 reads) and rejects `count != 0`,
   `size > 0x1000000`, `offset > 0x10000`.
 - `msgbuf_mdsr_snapshot()` copies the descriptor page into a disposable DMA
   page; `msgbuf_mdsr_arm()` points it at our buffer; `msgbuf_mdsr_restore()`

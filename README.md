@@ -48,7 +48,11 @@ FPKG installer is rejected up front.
 
 ## Build
 
-### Docker (recommended, fully reproducible)
+### Docker (recommended)
+
+The image pins the SQLite amalgamation by SHA-256; pass `SDK_SHA256` (and
+optionally `SDK_URL`) to also pin the toolchain release — otherwise the latest
+SDK release is fetched at build time.
 
 ```sh
 ./docker/build.sh                        # standard build -> kstuff.elf
@@ -56,8 +60,7 @@ FPKG installer is rejected up front.
 ```
 
 The image is built on demand from `docker/Dockerfile` and runs as your UID, so
-artifacts stay yours. `SDK_SHA256` / `SQLITE_SHA256` can be overridden as build
-args to pin a different toolchain.
+artifacts stay yours.
 
 ### Host toolchain
 
