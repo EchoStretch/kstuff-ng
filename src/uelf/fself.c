@@ -108,6 +108,7 @@ static int copy_from_kernel_buffer(void* dst, uint64_t src, uint64_t src_end, ui
 static int parse_header_fself(uint64_t header, uint32_t size, struct fself_header_info* info)
 {
     uint64_t header_end = header + size;
+    uint16_t header_size;
     uint16_t n_entries;
     memset(info, 0, sizeof(*info));
     if(header_end < header)
@@ -115,7 +116,8 @@ static int parse_header_fself(uint64_t header, uint32_t size, struct fself_heade
         METRIC_INC(fself_header_parse_failures);
         return 0;
     }
-    if(copy_from_kernel_buffer(&n_entries, header, header_end, 24, sizeof(n_entries)))
+    if(copy_from_kernel_buffer(&header_size, header, header_end, 12, sizeof(header_size))
+    || copy_from_kernel_buffer(&n_entries, header, header_end, 24, sizeof(n_entries)))
     {
         METRIC_INC(fself_header_parse_failures);
         return 0;
@@ -152,7 +154,12 @@ static int parse_header_fself(uint64_t header, uint32_t size, struct fself_heade
         return 0;
     }
     info->is_fself = 1;
-    info->authinfo_offset = ex_offset + 64 + 48 + n_entries * 80 + 80;
+    /* Use SELF header_size (offset 12) so both NPDRM (+48) and non-NPDRM (+0)
+     * FSELFs locate the embedded signature/authinfo block accurately. */
+    uint64_t meta_offset = (header_size >= ex_offset + 64)
+                         ? (uint64_t)header_size
+                         : (ex_offset + 64 + 48);
+    info->authinfo_offset = meta_offset + (uint64_t)n_entries * 80 + 80;
     METRIC_INC(fself_header_parse_fself);
     return info->is_fself;
 }
