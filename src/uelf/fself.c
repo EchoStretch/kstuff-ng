@@ -1,7 +1,9 @@
 #include <string.h>
 #include <errno.h>
+#include <sys/syscall.h>
 #include "fself.h"
 #include "utils.h"
+#include "structs.h"
 #include "traps.h"
 #include "log.h"
 #include "syscall_fixes.h"
@@ -558,6 +560,44 @@ int try_handle_fself_mailbox(uint64_t* regs, uint64_t lr)
 #undef RETURN_FSELF_MAILBOX
 }
 
+/*
+ * self_pager only retains 4 active sceSblAuthMgr contexts in its LRU cache.
+ * When an unwired process (such as a system daemon with proc->appinfo == NULL)
+ * loads more than 4 fake .sprx modules, earlier modules are evicted and a
+ * later demand fault re-enters self_pager_activate -> sceSblAuthMgrAuthHeader
+ * outside any hooked syscall. Setting the vm_map wire bit (0x4) during
+ * dynlib_load_prx makes the kernel call vm_map_wire() on the fake .sprx
+ * segments while kstuff's syscall hooks are armed, without affecting mmap().
+ */
+static void wire_dynlib_vm_map(void)
+{
+    uint64_t fw = FWVER;
+    if(fw < 0x100 || fw >= 0x1400)
+        return;
+
+    /* Derived from sys_mlockall (proc->p_vmspace) and
+     * application_on_exec_switched_vmspace (vm_map wire flag byte). */
+    const uint64_t proc_vmspace_offset = 0x200;
+    const uint64_t vm_map_wire_offset = fw < 0x105 ? 0x22c :
+                                        fw < 0x600 ? 0x23c : 0x244;
+    uint64_t td, frame, sysno, proc, vmspace;
+    uint8_t flags;
+    if(copy_current_thread_from_pcpu_cached(&td) || !td
+    || copy_u64_from_kernel(&frame, td + td_frame) || !frame
+    || copy_u64_from_kernel(&sysno, frame + iret_rax)
+    || (uint32_t)sysno != SYS_dynlib_load_prx)
+        return;
+    if(copy_u64_from_kernel(&proc, td + td_proc) || !proc
+    || copy_u64_from_kernel(&vmspace, proc + proc_vmspace_offset) || !vmspace
+    || copy_from_kernel(&flags, vmspace + vm_map_wire_offset, sizeof(flags)))
+        return;
+    if(!(flags & 0x4))
+    {
+        flags |= 0x4;
+        (void)copy_to_kernel(vmspace + vm_map_wire_offset, &flags, sizeof(flags));
+    }
+}
+
 int try_handle_fself_trap(uint64_t* regs)
 {
     METRIC_TIME_START(start_cycles);
@@ -649,6 +689,8 @@ int try_handle_fself_trap(uint64_t* regs)
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
             if(copy_u16_to_kernel(regs[RDI] + 62, 0xdeb7))
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
+            if(e_type == 0xfe18)
+                wire_dynlib_vm_map();
             regs[RSP] += 8;
             regs[RIP] = ret_addr;
             regs[RAX] = 0;
