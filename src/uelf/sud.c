@@ -120,6 +120,35 @@ static inline int sud_resolve_pid(uint64_t proc, uint32_t *pid_out)
     return 1;
 }
 
+static inline uint32_t sud_hash_td(uint64_t td)
+{
+    uint64_t h = td ^ (td >> 16);
+    h *= 0x9e3779b97f4a7c15ull;
+    return (uint32_t)(h >> 55) & (SHARED_SUD_HASH_BUCKETS - 1);
+}
+
+static inline void sud_hash_insert_locked(uint64_t td, size_t idx)
+{
+    uint32_t b = sud_hash_td(td);
+    for(uint32_t probe = 0; probe < SHARED_SUD_HASH_BUCKETS; probe++)
+    {
+        uint32_t pos = (b + probe) & (SHARED_SUD_HASH_BUCKETS - 1);
+        if(shared_area.sud_hash[pos] == 0)
+        {
+            shared_area.sud_hash[pos] = (uint16_t)(idx + 1);
+            return;
+        }
+    }
+}
+
+static inline void sud_hash_rebuild_locked(size_t count)
+{
+    for(size_t b = 0; b < SHARED_SUD_HASH_BUCKETS; b++)
+        shared_area.sud_hash[b] = 0;
+    for(size_t i = 0; i < count; i++)
+        sud_hash_insert_locked(shared_area.sud_slots[i].td, i);
+}
+
 static inline void sud_clear_slot_locked(size_t i)
 {
     size_t last = sud_count_locked() - 1;
@@ -127,6 +156,7 @@ static inline void sud_clear_slot_locked(size_t i)
     if(i != last)
         shared_area.sud_slots[i] = shared_area.sud_slots[last];
     shared_area.sud_slots[last] = (struct kstuff_sud_slot){0};
+    sud_hash_rebuild_locked(last);
     sud_publish_count_locked(last);
     sud_lookup_update_end();
 }
@@ -276,7 +306,10 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         shared_area.sud_slots[idx].handler = handler;
         shared_area.sud_slots[idx].active = 1;
         if(!was_active)
+        {
+            sud_hash_insert_locked(td, idx);
             sud_publish_count_locked(idx + 1);
+        }
         sud_lookup_update_end();
 
         /* Keep the slot live while the process-wide fields are changing.
@@ -393,17 +426,68 @@ int try_dispatch_syscall_user(uint64_t* regs)
 
     struct kstuff_sud_slot slot;
     int found = 0;
-    sud_lock();
-    for(size_t i = 0; i < sud_count_locked(); i++)
+    int resolved = 0;
+    for(int attempt = 0; attempt < 8; attempt++)
     {
-        if(shared_area.sud_slots[i].td == td)
+        uint64_t seq1 = __atomic_load_n(&shared_area.sud_lookup_seq,
+                                        __ATOMIC_ACQUIRE);
+        if(seq1 & 1)
         {
-            slot = shared_area.sud_slots[i];
-            found = 1;
+            __asm__ volatile("pause");
+            continue;
+        }
+        size_t count = __atomic_load_n(&shared_area.sud_active_count,
+                                       __ATOMIC_RELAXED);
+        if(count == 0)
+            return 0;
+
+        found = 0;
+        uint32_t b = sud_hash_td(td);
+        for(uint32_t probe = 0; probe < SHARED_SUD_HASH_BUCKETS; probe++)
+        {
+            uint16_t entry = __atomic_load_n(
+                &shared_area.sud_hash[(b + probe) & (SHARED_SUD_HASH_BUCKETS - 1)],
+                __ATOMIC_RELAXED);
+            if(entry == 0)
+                break;
+            size_t idx = (size_t)(entry - 1);
+            if(idx < count && idx < SHARED_SUD_SLOTS)
+            {
+                struct kstuff_sud_slot cand = shared_area.sud_slots[idx];
+                if(cand.td == td && cand.active)
+                {
+                    slot = cand;
+                    found = 1;
+                    break;
+                }
+            }
+        }
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint64_t seq2 = __atomic_load_n(&shared_area.sud_lookup_seq,
+                                        __ATOMIC_RELAXED);
+        if(seq1 == seq2)
+        {
+            resolved = 1;
             break;
         }
     }
-    sud_unlock();
+
+    if(!resolved)
+    {
+        found = 0;
+        sud_lock();
+        for(size_t i = 0; i < sud_count_locked(); i++)
+        {
+            if(shared_area.sud_slots[i].td == td)
+            {
+                slot = shared_area.sud_slots[i];
+                found = 1;
+                break;
+            }
+        }
+        sud_unlock();
+    }
 
     if(!found)
         return 0;

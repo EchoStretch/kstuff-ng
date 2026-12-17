@@ -10,16 +10,17 @@ enum {
     SHARED_FAKE_KEY_SLOTS = 63,
     SHARED_FPKG_PLAINTEXT_LATCH_SLOTS = 8,
     SHARED_FPKG_SCOPE_SLOTS = 8,
-    SHARED_SUD_SLOTS = 128,
+    SHARED_SUD_SLOTS = 256,
+    SHARED_SUD_HASH_BUCKETS = 512,
     SHARED_LOG_WORD_CAP = 16,
     SHARED_LOG_MSG_CAP = 488,
     SHARED_IOCTL_COM_TRACK_CAP = 128,
 };
 
 #if KSTUFF_OBS
-enum { SHARED_AREA_SIZE = 24576 };
+enum { SHARED_AREA_SIZE = 32768 };
 #else
-enum { SHARED_AREA_SIZE = 16384 };
+enum { SHARED_AREA_SIZE = 24576 };
 #endif
 
 struct kstuff_fpkg_plaintext_latch
@@ -463,6 +464,9 @@ struct shared_area_layout
         uint32_t active;
         uint32_t pid;
     } sud_slots[SHARED_SUD_SLOTS];
+    /* Open-addressed hash table mapping td -> (slot_idx + 1), 0 = empty.
+     * Protected by sud_lock for writers and sud_lookup_seq for lock-free readers. */
+    uint16_t sud_hash[SHARED_SUD_HASH_BUCKETS];
 #if KSTUFF_OBS
     struct kstuff_metrics metrics;
     struct kstuff_word_log word_log;
@@ -495,8 +499,8 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl 
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 21280, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 29472, "unexpected shared_area size");
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 15112, "unexpected non-OBS shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 23304, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");
