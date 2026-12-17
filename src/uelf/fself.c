@@ -541,28 +541,35 @@ int try_handle_fself_trap(uint64_t* regs)
     if(regs[RIP] == (uint64_t)loadSelfSegment_watchpoint)
     {
         METRIC_INC(fself_trap_watchpoint);
-        uint64_t frame[4];
-        if(copy_from_kernel(frame, regs[RSP], sizeof(frame)))
+        /*
+         * TODO(FW_PORT): verify the watchpoint helper prologue push count and
+         * destination register. 1.00-10.60 push 3 registers (frame[4], LR at
+         * frame[3]); 11.00+ push 5 registers (frame[6], LR at frame[5]).
+         */
+        size_t frame_qwords = (FWVER >= 0x1100) ? 6 : 4;
+        size_t frame_size = frame_qwords * sizeof(uint64_t);
+        uint64_t frame[6];
+        if(copy_from_kernel(frame, regs[RSP], frame_size))
             RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
-        /* TODO(FW_PORT): verify the watchpoint's destination register. */
         regs[(FWVER >= 0x800) ? RAX : R10] |= 0xffffull << 48;
-        if(frame[3] == (uint64_t)loadSelfSegment_watchpoint_lr)
+        uint64_t lr = frame[frame_qwords - 1];
+        if(lr == (uint64_t)loadSelfSegment_watchpoint_lr)
         {
-            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_loadSelfSegment, sizeof(frame)))
+            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_loadSelfSegment, frame_size))
                 emulated = 1;
             else
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
         }
-        else if(frame[3] == (uint64_t)decryptSelfBlock_watchpoint_lr)
+        else if(lr == (uint64_t)decryptSelfBlock_watchpoint_lr)
         {
-            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptSelfBlock, sizeof(frame)))
+            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptSelfBlock, frame_size))
                 emulated = 1;
             else
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
         }
-        else if(frame[3] == (uint64_t)decryptMultipleSelfBlocks_watchpoint_lr)
+        else if(lr == (uint64_t)decryptMultipleSelfBlocks_watchpoint_lr)
         {
-            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptMultipleSelfBlocks, sizeof(frame)))
+            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptMultipleSelfBlocks, frame_size))
                 emulated = 1;
             else
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
