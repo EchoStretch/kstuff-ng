@@ -113,6 +113,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         {
             stack_frame[6] = stack_frame[7] = stack_frame[8] = stack_frame[9] = 0;
             stack_frame[10] &= -16;
+            stack_frame[11] = 0x400;
         }
         if(push_stack_checked(regs, stack_frame, sizeof(stack_frame)))
             return EFAULT;
@@ -252,9 +253,17 @@ void handle_kekcall_trap(uint64_t* regs, uint32_t trap)
         if(kpeek64_checked(tail[8]+td_proc, &proc_u))
             goto fail_remote_syscall;
         int64_t proc = proc_u;
+        int walked_to_head = 0;
         while(proc < -0x100000000)
         {
             if(kpeek64_checked(proc+8, &proc_u))
+                goto fail_remote_syscall;
+            proc = proc_u;
+            walked_to_head = 1;
+        }
+        if(walked_to_head && proc)
+        {
+            if(kpeek64_checked(proc, &proc_u))
                 goto fail_remote_syscall;
             proc = proc_u;
         }
@@ -276,7 +285,7 @@ void handle_kekcall_trap(uint64_t* regs, uint32_t trap)
                 return;
             return;
         }
-        if(kpeek64_checked(proc+16, &regs[RDI]))
+        if(kpeek64_checked(proc+16, &regs[RDI]) || !regs[RDI])
             goto fail_remote_syscall;
         uint64_t stack_frame_2[14] = {(uint64_t)doreti_iret, MKTRAP(TRAP_KEKCALL, 3), [6] = tail[8], regs[RDI]};
         memcpy(stack_frame_2+8, tail+2, 48);
@@ -339,10 +348,9 @@ fail_remote_syscall:
         if(trap == 3 && !(uint32_t)regs[RAX])
         {
             uint64_t retval;
-            if(kpeek64_checked(tail[1]+td_retval, &retval))
+            if(kpeek64_checked(tail[1]+td_retval, &retval)
+            || copy_u64_to_kernel(tail[0]+td_retval, retval))
                 regs[RAX] = EFAULT;
-            else
-                kpoke64(tail[0]+td_retval, retval);
         }
         regs[RIP] = tail[8];
     }

@@ -88,9 +88,17 @@ static const uint8_t fpkg_plaintext_seed_marker[16] =
     "PPRPLAIN-NOAUTH!";
 
 /* Firmware-specific FPKG ABI and resume data share one retail profile. */
+static const struct fpkg_firmware_profile* s_fpkg_profile;
+static int s_fpkg_profile_initialized;
+
 static const struct fpkg_firmware_profile* get_fpkg_profile(void)
 {
-    return fpkg_firmware_profile_for(FWVER);
+    if(!s_fpkg_profile_initialized)
+    {
+        s_fpkg_profile = fpkg_firmware_profile_for(FWVER);
+        s_fpkg_profile_initialized = 1;
+    }
+    return s_fpkg_profile;
 }
 
 static uint64_t fpkg_pfs_plaintext_get_xts_index(void)
@@ -761,8 +769,11 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
 
     struct kstuff_fpkg_plaintext_staging* staging =
         &shared_area.fpkg_plaintext_staging;
-    if(__atomic_load_n(&staging->td, __ATOMIC_ACQUIRE) != td
-    || __atomic_load_n(&staging->bytes_written, __ATOMIC_ACQUIRE)
+    if(__atomic_load_n(&staging->td, __ATOMIC_ACQUIRE) != td)
+        return EINVAL;
+    if(__atomic_load_n(&staging->ready, __ATOMIC_ACQUIRE))
+        return EBUSY;
+    if(__atomic_load_n(&staging->bytes_written, __ATOMIC_ACQUIRE)
                                                    != FPKG_STAGING_SIZE
     || validate_fpkg_plaintext_staging(staging))
     {
@@ -1102,10 +1113,10 @@ static struct crypto_message_info inspect_crypto_message(
             return info;
         }
     }
-    if(is_hmac_message(msg_data))
+    else if(is_hmac_message(msg_data))
     {
         int key_idx = HANDLE_TO_IDX(msg_data[20]);
-        if(msg_data[3] != msg_data[1] * 8)
+        if(msg_data[1] > UINT64_MAX / 8 || msg_data[3] != msg_data[1] * 8)
         {
             METRIC_INC(fpkg_reject_hmac_bad_shape);
         }
@@ -1122,7 +1133,10 @@ static struct crypto_message_info inspect_crypto_message(
             return info;
         }
     }
-    METRIC_INC(fpkg_reject_other_message);
+    else
+    {
+        METRIC_INC(fpkg_reject_other_message);
+    }
     return (struct crypto_message_info){
         .kind = CRYPTO_MESSAGE_OTHER,
         .key_idx = -1,
@@ -1295,14 +1309,16 @@ exit:
 
 int is_fpkg_trap_rip(uint64_t rip)
 {
-    uint64_t put_cmac = fpkg_pfs_plaintext_put_cmac_call();
-    uint64_t put_xts = fpkg_pfs_plaintext_put_xts_call();
-    return rip == (uint64_t)sceSblServiceCryptAsync_deref_singleton
-        || rip == fpkg_pfs_plaintext_get_xts_index()
-        || rip == fpkg_pfs_plaintext_get_cmac_index()
-        || (put_cmac && rip == put_cmac)
-        || (put_xts && rip == put_xts)
-        || rip == fpkg_pfs_plaintext_clear_key_missing();
+    if(rip == (uint64_t)sceSblServiceCryptAsync_deref_singleton)
+        return 1;
+    const struct fpkg_firmware_profile* profile = get_fpkg_profile();
+    if(!profile)
+        return 0;
+    return rip == (uint64_t)fpkg_pfs_get_xts_index
+        || rip == (uint64_t)fpkg_pfs_get_cmac_index
+        || rip == (uint64_t)fpkg_pfs_cleanup_keys + profile->cleanup_cmac_call_delta
+        || rip == (uint64_t)fpkg_pfs_cleanup_keys + profile->cleanup_xts_call_delta
+        || rip == (uint64_t)fpkg_pfs_clear_key_missing;
 }
 
 int try_handle_fpkg_trap(uint64_t* regs)
@@ -1340,6 +1356,31 @@ int try_handle_fpkg_trap(uint64_t* regs)
     else
         return 0;
     return 1;
+}
+
+static int zero_clear_key_response(uint64_t dst)
+{
+    const size_t sz = 16;
+    uint64_t phys1, phys1_end;
+    if(!virt2phys(dst, &phys1, &phys1_end) || phys1_end <= phys1)
+        return EFAULT;
+    size_t chk1 = phys1_end - phys1;
+    if(chk1 >= sz)
+    {
+        memset(DMEM + phys1, 0, sz);
+        return 0;
+    }
+    if(dst > ~0ull - chk1)
+        return EFAULT;
+    uint64_t phys2, phys2_end;
+    size_t rem = sz - chk1;
+    if(!virt2phys(dst + chk1, &phys2, &phys2_end)
+    || phys2_end <= phys2
+    || (phys2_end - phys2) < rem)
+        return EFAULT;
+    memset(DMEM + phys1, 0, chk1);
+    memset(DMEM + phys2, 0, rem);
+    return 0;
 }
 
 int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
@@ -1541,7 +1582,7 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
                 return 0;
             memcpy(&pfs_mode, DMEM+req[3]+0x1c, sizeof(pfs_mode));
         }
-        if(!mode_error && fpkg_abi
+        if(!mode_error && fpkg_abi && fpkg_plaintext_latched
         && pfs_mode == FPKG_PFS_CONTROL_PLAINTEXT_NOAUTH)
         {
             /* sm_pfs command 0x0001 returns the fixed verified header size. */
@@ -1764,12 +1805,14 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
             return 0;
 
         int key = HANDLE_TO_IDX(handle);
-        if(key >= 0)
+        if(key >= 0 && claim_fake_key(key))
         {
-            if(copy_to_kernel(regs[RDX], (const uint64_t[16]){}, 16))
+            if(zero_clear_key_response(regs[RDX]))
+            {
+                restore_claimed_fake_key(key);
                 return 0;
-            if(!unregister_fake_key(key))
-                return 0;
+            }
+            release_claimed_fake_key(key);
             regs[RIP] = lr;
             regs[RAX] = 0;
             regs[RSP] += 8;

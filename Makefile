@@ -151,7 +151,7 @@ BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znv
                 -ffreestanding -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
 
-$(BEARSSL_LIB): | modules
+$(BEARSSL_LIB): $(MODULE)/overrides.h | modules
 	@test -f $(BEARSSL)/src/ssl/ssl_engine.c || \
 	  { echo "module/BearSSL is not populated; run: make modules"; exit 1; }
 	@mkdir -p $(BEARSSL)/build/obj
@@ -159,7 +159,7 @@ $(BEARSSL_LIB): | modules
 	  for f do \
 	    o="$(BEARSSL)/build/obj/$${f#$(BEARSSL)/src/}"; o="$${o%.c}.o"; \
 	    mkdir -p "$$(dirname "$$o")"; \
-	    if [ ! -f "$$o" ] || [ "$$f" -nt "$$o" ]; then \
+	    if [ ! -f "$$o" ] || [ "$$f" -nt "$$o" ] || [ "$(MODULE)/overrides.h" -nt "$$o" ]; then \
 	      $(BEARSSL_CC) -W -Wall -Os -fPIC -I"$(BEARSSL)/src" -I"$(BEARSSL)/inc" -c -o "$$o.tmp" "$$f" || { \
 	        rm -f "$$o.tmp"; printf "bearssl: failed to compile %s\n" "$$f" >&2; exit 1; \
 	      }; \
@@ -217,6 +217,7 @@ src/uelf/crt.o: src/uelf/crt.asm
 	$(YASM) src/uelf/crt.asm -f elf64 -o $@
 
 src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
+               include/structs.h \
                include/fpkg-control.h include/fpkg-resume.h \
                include/fpkg-firmware-profile.h include/fpkg-firmware-policy.h \
                src/uelf/crt.o $(BEARSSL_LIB) $(ISAL_LIB) $(BUILD_CONFIG)
