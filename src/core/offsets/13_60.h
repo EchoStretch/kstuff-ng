@@ -39,7 +39,7 @@ DEF(M_something, 0x152D4B0)//Checked
 DEF(loadSelfSegment_epilogue, -0x987B5C)//Checked
 DEF(loadSelfSegment_watchpoint, -0x2FCFE4)
 DEF(loadSelfSegment_watchpoint_lr, -0x987DA7)
-DEF(decryptSelfBlock_watchpoint_lr, -0x987A32)
+DEF(decryptSelfBlock_watchpoint_lr, -0x987A3B)
 DEF(decryptSelfBlock_epilogue, -0x9879C1)
 DEF(decryptMultipleSelfBlocks_watchpoint_lr, -0x9872F9)
 DEF(decryptMultipleSelfBlocks_epilogue, -0x987253)
