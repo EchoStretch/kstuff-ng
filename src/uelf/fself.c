@@ -262,19 +262,38 @@ extern char decryptMultipleSelfBlocks_watchpoint_lr[];
 extern char decryptMultipleSelfBlocks_epilogue[];
 extern char mini_syscore_header[];
 
+enum
+{
+    WATCHPOINT_ARG_SCRATCH_QWORDS = 5,
+    WATCHPOINT_DBGREGS_QWORDS = 7,
+    WATCHPOINT_SAVE_QWORDS = WATCHPOINT_ARG_SCRATCH_QWORDS + WATCHPOINT_DBGREGS_QWORDS,
+    WATCHPOINT_MAX_FRAME_QWORDS = 6,
+};
+
 static int set_dbgregs_for_watchpoint(uint64_t* regs, const uint64_t* dbgregs, size_t frame_size)
 {
-    uint64_t buf[frame_size/8 + 7];
+    uint64_t buf[WATCHPOINT_MAX_FRAME_QWORDS + WATCHPOINT_SAVE_QWORDS];
+    size_t frame_qwords = frame_size / sizeof(uint64_t);
+    size_t total_size = frame_size + WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t);
     uint64_t new_rsp;
     struct dbgregs_snapshot snapshot;
+    if(frame_qwords > WATCHPOINT_MAX_FRAME_QWORDS)
+        return 0;
     if(peek_stack_checked(regs, buf, frame_size))
         return 0;
     if(snapshot_current_dbgregs_checked(&snapshot))
         return 0;
-    memcpy(buf + frame_size/8, snapshot.dr, sizeof(snapshot.dr));
-    buf[frame_size/8 + 6] = snapshot.had_dbregs;
-    new_rsp = regs[RSP] - (sizeof(buf) - frame_size);
-    if(copy_to_kernel(new_rsp, buf, sizeof(buf)))
+    /*
+     * Leave outgoing-argument scratch below the saved debug registers so
+     * callers that pass stack arguments via [rsp+...] (such as
+     * decryptMultipleSelfBlocks) do not overwrite saved DR0..DR2, while
+     * keeping the 96-byte shift 16-byte aligned.
+     */
+    memset(buf + frame_qwords, 0, WATCHPOINT_ARG_SCRATCH_QWORDS * sizeof(uint64_t));
+    memcpy(buf + frame_qwords + WATCHPOINT_ARG_SCRATCH_QWORDS, snapshot.dr, sizeof(snapshot.dr));
+    buf[frame_qwords + WATCHPOINT_ARG_SCRATCH_QWORDS + 6] = snapshot.had_dbregs;
+    new_rsp = regs[RSP] - WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t);
+    if(copy_to_kernel(new_rsp, buf, total_size))
         return 0;
     if(install_dbgregs_checked(dbgregs, &snapshot))
     {
@@ -288,12 +307,15 @@ static int set_dbgregs_for_watchpoint(uint64_t* regs, const uint64_t* dbgregs, s
 
 static int unset_dbgregs_for_watchpoint(uint64_t* regs)
 {
-    uint64_t dbgregs[7];
-    if(peek_stack_checked(regs, dbgregs, sizeof(dbgregs)))
+    uint64_t dbgregs[WATCHPOINT_DBGREGS_QWORDS];
+    if(peek_stack_tail_checked(regs, dbgregs,
+                               WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t),
+                               WATCHPOINT_ARG_SCRATCH_QWORDS * sizeof(uint64_t),
+                               sizeof(dbgregs)))
         return 0;
     if(restore_dbgregs_state_checked(dbgregs, dbgregs[6]))
         return 0;
-    regs[RSP] += sizeof(dbgregs);
+    regs[RSP] += WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t);
     return 1;
 }
 
