@@ -39,7 +39,10 @@ class FullShutdownContract(unittest.TestCase):
     def test_pending_power_gate_is_denied_during_shutdown(self):
         helper = M.split("static void reject_power_gate_for_shutdown(", 1)[1].split(
             "static int restore_sleep_security_flag(", 1)[0]
-        self.assertIn("monitor->resume_requested || monitor->completion_bits", helper)
+        self.assertIn("if(monitor->resume_requested)", helper)
+        self.assertIn("if(monitor->completion_bits)", helper)
+        self.assertIn("if(!sceKernelSetEventFlag(g_resume_gate, monitor->completion_bits))", helper)
+        self.assertIn("monitor->completion_bits = 0;", helper)
         self.assertIn("FPKG_RESUME_FAILED | FPKG_RESUME_IDLE", helper)
         self.assertIn("sceKernelPollEventFlag(g_resume_gate, FPKG_POWER_REQUESTS", helper)
         self.assertIn("complete_resume_gate_request(monitor, 0)", helper)
@@ -84,6 +87,16 @@ class FullShutdownContract(unittest.TestCase):
         watcher = S.split("static void *shellui_patch_thread(", 1)[1]
         self.assertLess(watcher.index("if (fpkg_manager_shutting_down())"),
                         watcher.index("kqueue()"))
+
+    def test_shellui_wait_bounded_but_idle_scans_suppressed(self):
+        watcher = S.split("static void *shellui_patch_thread(", 1)[1]
+        self.assertIn("int nev = kevent(kq, NULL, 0, &event, 1, &timeout);", watcher)
+        self.assertIn("if (fpkg_manager_shutting_down())\\n            continue;", watcher)
+        no_events = watcher.split("if (nev == 0) {", 1)[1].split(
+            "if (event.flags & EV_ERROR)", 1)[0]
+        self.assertIn("if (!retry_until_patched && retry_checks == 0)", no_events)
+        self.assertLess(no_events.index("if (!retry_until_patched"),
+                        no_events.index('find_pid("SceShellUI")'))
 
     def test_no_live_hook_unload(self):
         self.assertIn("for(;;)", MAIN)

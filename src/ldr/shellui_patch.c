@@ -781,8 +781,12 @@ static void *shellui_patch_thread(void *arg) {
 
         struct kevent event;
         struct timespec timeout = {1, 0};
-        int nev = kevent(kq, NULL, 0, &event, 1,
-                         (retry_until_patched || retry_checks > 0) ? &timeout : NULL);
+        /* Always bound the wait so power-off can quiesce this watcher.
+         * Do not turn this into periodic ShellUI process discovery: a
+         * timeout without pending retries only checks shutdown state. */
+        int nev = kevent(kq, NULL, 0, &event, 1, &timeout);
+        if (fpkg_manager_shutting_down())
+            continue;
         if (nev < 0) {
             if (errno == EINTR)
                 continue;
@@ -795,6 +799,8 @@ static void *shellui_patch_thread(void *arg) {
         }
 
         if (nev == 0) {
+            if (!retry_until_patched && retry_checks == 0)
+                continue;
             pid_t shellui_pid = find_pid("SceShellUI");
             if (shellui_pid == PID_LOOKUP_ERROR) {
                 retry_until_patched = true;

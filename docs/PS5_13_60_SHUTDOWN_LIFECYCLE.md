@@ -65,3 +65,16 @@ candidate until those cycles are verified.
   were installed. This change only affects rare error paths, not regular
   startup in WORKING/MAIN_ON_STANDBY.
 - No new firmware offsets or arbitrary kernel callbacks were introduced.
+
+## Follow-up: watcher event-wait responsiveness
+
+The ShellUI watcher used to block indefinitely in `kevent()` when no patch
+retry was pending. It now wakes at most once per second to observe the
+process-local shutdown state. Critically, an idle timeout **does not**
+perform `find_pid()`, retaining the previous no-1-Hz-discovery optimization.
+The shutdown guard is also rechecked immediately after `kevent()` returns,
+before processing stale process events.
+
+An orphaned pending completion is explicitly marked FAILED rather than
+risking a stale READY response on shutdown. This path touches only the
+userland named event flag; it does not attempt kernel/A53 teardown.

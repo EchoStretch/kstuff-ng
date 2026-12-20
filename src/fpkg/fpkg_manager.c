@@ -908,11 +908,21 @@ static void reject_power_gate_for_shutdown(struct power_monitor_state *monitor)
 
     /* Some requests were already claimed and their request bit cleared;
      * a failed SetEventFlag can also leave a completion for retry. */
-    if(monitor->resume_requested || monitor->completion_bits)
+    if(monitor->resume_requested)
     {
         monitor->completion_bits = FPKG_RESUME_ACK |
                                    FPKG_RESUME_FAILED | FPKG_RESUME_IDLE;
         complete_resume_gate_request(monitor, 0);
+        return;
+    }
+    if(monitor->completion_bits)
+    {
+        /* Defensive case: a pending ACK with no tracked request must not
+         * retain READY or retry as a successful resume on shutdown. */
+        monitor->completion_bits = FPKG_RESUME_ACK |
+                                   FPKG_RESUME_FAILED | FPKG_RESUME_IDLE;
+        if(!sceKernelSetEventFlag(g_resume_gate, monitor->completion_bits))
+            monitor->completion_bits = 0;
         return;
     }
 
