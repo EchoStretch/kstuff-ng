@@ -91,7 +91,7 @@ class FullShutdownContract(unittest.TestCase):
     def test_shellui_wait_bounded_but_idle_scans_suppressed(self):
         watcher = S.split("static void *shellui_patch_thread(", 1)[1]
         self.assertIn("int nev = kevent(kq, NULL, 0, &event, 1, &timeout);", watcher)
-        self.assertIn("if (fpkg_manager_shutting_down())\\n            continue;", watcher)
+        self.assertIn("if (fpkg_manager_shutting_down())\n            continue;", watcher)
         no_events = watcher.split("if (nev == 0) {", 1)[1].split(
             "if (event.flags & EV_ERROR)", 1)[0]
         self.assertIn("if (!retry_until_patched && retry_checks == 0)", no_events)
