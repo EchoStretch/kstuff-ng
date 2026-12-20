@@ -36,6 +36,24 @@ class FullShutdownContract(unittest.TestCase):
         self.assertEqual(lost.count("if(!fpkg_manager_shutting_down())"), 2)
         self.assertEqual(lost.count("power_monitor_fail_closed(monitor, 0)"), 2)
 
+    def test_reject_initial_install_if_shutdown_in_progress(self):
+        prepare = M.split("int fpkg_manager_prepare_resume_gate(void)", 1)[1]
+        self.assertIn("open_system_state_flag(&initial_state_flag, &initial_pattern)", prepare)
+        self.assertIn("system_state(initial_pattern) == SYSTEM_STATE_SHUTDOWN_ON_GOING", prepare)
+        self.assertLess(prepare.index("system_state(initial_pattern)"),
+                        prepare.index("resolve_fpkg_kekcall_target()"))
+        self.assertIn("sceKernelCloseEventFlag(initial_state_flag)", prepare)
+
+    def test_startup_quiesces_and_distinguishes_fallback_from_fatal(self):
+        startup = M.split("int fpkg_manager_start_power_monitor(void)", 1)[1]
+        self.assertIn("initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING", startup)
+        self.assertLess(startup.index("initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING"),
+                        startup.index("power_monitor_fail_closed(&g_power_monitor, 1)"))
+        self.assertIn("return 1;", startup)
+        self.assertIn("if(!fpkg_manager_shutting_down())", startup)
+        self.assertIn("if(fpkg_monitor_rv > 0)", MAIN)
+        self.assertIn("else if(fpkg_monitor_rv < 0)", MAIN)
+
     def test_shellui_quiesces_and_checks_both_sides_of_lock(self):
         self.assertIn("int fpkg_manager_shutting_down(void);", H)
         patch = S.split("static bool patch_new_shellui(", 1)[1]

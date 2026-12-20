@@ -1281,6 +1281,21 @@ int fpkg_manager_prepare_resume_gate(void)
         return 0;
     if(g_resume_gate >= 0)
         return 0;
+    /* Check before installing any kernel/ShellCore hooks. If the payload
+     * loader starts us during full power-off, never initialize a resident. */
+    kernel_event_flag_t initial_state_flag = -1;
+    uint64_t initial_pattern = 0;
+    if(open_system_state_flag(&initial_state_flag, &initial_pattern) == 0)
+    {
+        sceKernelCloseEventFlag(initial_state_flag);
+        if(system_state(initial_pattern) == SYSTEM_STATE_SHUTDOWN_ON_GOING)
+        {
+            __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
+            klog_printf("kstuff-ng: lifecycle: refusing initial install "
+                        "during SHUTDOWN_ON_GOING\n");
+            return -1;
+        }
+    }
     if(resolve_fpkg_kekcall_target())
         return -1;
     klog_printf("kstuff-ng: fpkg-resume: resident probe enter fw=%04x getpid=%p gate=%p\n",
@@ -1330,9 +1345,16 @@ int fpkg_manager_start_power_monitor(void)
     }
     else
     {
-        /* A non-WORKING baseline must keep plaintext mounts disabled until
-         * the monitor observes a stable return to WORKING. */
-        if(!system_state_allows_fpkg(system_state(pattern)))
+        unsigned initial_state = system_state(pattern);
+        /* core_main may have completed just as full shutdown began.
+         * Do not run A53 transport cleanup in this power-off window. */
+        if(initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING)
+        {
+            __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
+            klog_printf("kstuff-ng: lifecycle: monitor observed initial "
+                        "SHUTDOWN_ON_GOING; A53 work quiesced\n");
+        }
+        else if(!system_state_allows_fpkg(initial_state))
             power_monitor_fail_closed(&g_power_monitor, 1);
     }
     if(publish_ready(0))
@@ -1353,9 +1375,11 @@ int fpkg_manager_start_power_monitor(void)
             sceKernelCloseEventFlag(g_power_monitor.event_flag);
             g_power_monitor.event_flag = -1;
         }
-        power_monitor_fail_closed(&g_power_monitor, 0);
-        notify("FPKG power monitor failed.  FPKG is disabled.");
-        return -1;
+        if(!fpkg_manager_shutting_down())
+            power_monitor_fail_closed(&g_power_monitor, 0);
+        notify("FPKG power monitor thread unavailable; using main thread.");
+        /* Caller can safely use the main thread as the gate consumer. */
+        return 1;
     }
     (void)pthread_detach(g_power_monitor_thread);
     g_power_monitor_started = 1;

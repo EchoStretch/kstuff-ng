@@ -47,3 +47,17 @@ front-button cold boot, controller-button power-on and rest/resume. Record
 klog state transitions and differentiate an actual failed power-off from a
 finished shutdown followed by controller wake failure. Do not autodeploy a
 candidate until those cycles are verified.
+
+## Follow-up hardening
+
+- Preflight `SceSystemStateMgrInfo` before the resident gate and kernel hooks
+  are installed. If the OS already reports state 100, abort the installation
+  without adding kernel/ShellCore hooks.
+- On monitor initialization, recognize an already active shutdown before
+  performing generic non-working A53 cleanup; keep readiness fail-closed.
+- Distinguish a **recoverable pthread startup failure** (return +1, main
+  thread becomes the FPKG gate consumer) from a **fatal readiness error**
+  (return -1, no unqualified monitor). The resident must not exit after hooks
+  were installed. This change only affects rare error paths, not regular
+  startup in WORKING/MAIN_ON_STANDBY.
+- No new firmware offsets or arbitrary kernel callbacks were introduced.

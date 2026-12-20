@@ -82,10 +82,17 @@ int main(void)
         klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
     }
 
-    if(fpkg_monitor_rv)
+    if(fpkg_monitor_rv > 0)
     {
         klog_printf("kstuff-ng: running FPKG power monitor on main thread\n");
         fpkg_manager_run_power_monitor();
+    }
+    else if(fpkg_monitor_rv < 0)
+    {
+        /* Do not retry a fatally failed readiness publication: leave kernel
+         * hooks resident, but never start an unqualified FPKG monitor. */
+        klog_printf("kstuff-ng: FPKG monitor startup failed; "
+                    "resident retained without new A53 work\n");
     }
 
     /* The SDK unloads payload code when main returns. Both workers live here. */
