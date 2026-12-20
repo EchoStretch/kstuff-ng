@@ -42,6 +42,7 @@ enum {
     /* MAIN_ON_STANDBY runs the main SoC and real A53 (for example during
      * BG_DAILY_CHECK Connected Standby wakes) and calls forceResumeAllApps().
      * SUSPEND_ON_GOING (300) still closes FPKG readiness before S3. */
+    SYSTEM_STATE_SHUTDOWN_ON_GOING = 100U,
     SYSTEM_STATE_MAIN_ON_STANDBY = 500U,
     SYSTEM_STATE_WORKING = 1000U,
 };
@@ -72,7 +73,14 @@ static int g_patch_installed;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
+/* Never release resident code while kernel and ShellCore hooks reference it. */
+static int g_shutdown_in_progress;
 static kernel_event_flag_t g_resume_gate = -1;
+
+int fpkg_manager_shutting_down(void)
+{
+    return __atomic_load_n(&g_shutdown_in_progress, __ATOMIC_ACQUIRE);
+}
 
 struct fpkg_resume_mount {
     uint64_t phase3_slot;
@@ -1135,12 +1143,30 @@ static void *power_monitor_main(void *arg)
 
         unsigned state = system_state(pattern);
         int working = system_state_allows_fpkg(state);
+        int was_shutting_down = fpkg_manager_shutting_down();
+        int shutting_down = state == SYSTEM_STATE_SHUTDOWN_ON_GOING;
+        /* Publish before logging or any further work. */
+        __atomic_store_n(&g_shutdown_in_progress, shutting_down, __ATOMIC_RELEASE);
         if(state != previous_state)
         {
             klog_printf("kstuff-ng: fpkg-resume: manager: state=%u pattern=0x%llx\n",
                        state, (unsigned long long)pattern);
             previous_state = state;
         }
+        if(shutting_down)
+        {
+            if(!was_shutting_down)
+                klog_printf("kstuff-ng: lifecycle: SHUTDOWN_ON_GOING; "
+                            "quiescing FPKG/A53 and ShellUI patch work\n");
+            /* Full shutdown is not rest. Leave resident hooks mapped, but do
+             * not query mounts, mutate A53, or service the suspend/resume gate
+             * after OS power-off has begun. */
+            usleep(POWER_POLL_INTERVAL_US);
+            continue;
+        }
+        if(was_shutting_down)
+            klog_printf("kstuff-ng: lifecycle: left SHUTDOWN_ON_GOING; "
+                        "monitor resumed state=%u\n", state);
         /* WORKING or MAIN_ON_STANDBY is published inside OnResume. Do not
          * start an A53 transaction there: it can occupy this sole request
          * consumer before ShellCore reaches the gate. Consume app-resume

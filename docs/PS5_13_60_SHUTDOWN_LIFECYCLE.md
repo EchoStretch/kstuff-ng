@@ -1,0 +1,46 @@
+# PS5 13.60 full-shutdown guard — 2026-12-20
+
+## Problem
+
+After upgrading to kstuff-ng v1.05, a firmware-13.60 user reported that the
+DualSense sometimes no longer powers on the console after normal shutdown,
+although the physical power button works. This is correlated with the update;
+it does **not** establish root cause.
+
+The OS state flag `SceSystemStateMgrInfo` uses low-state **100**
+(`SHUTDOWN_ON_GOING`) for full power-off. This is distinct from suspend-going
+(300), connected standby (500) and working (1000). The generic non-working
+branch of the FPKG monitor previously could enter `fpkg_manager_suspend()`
+during state 100 and invoke the A53 transport shutdown in the power transition.
+
+## Safeguard
+
+- On observation of state 100, atomically publish a process-local shutdown
+  flag and park the FPKG power monitor without touching A53, retained FPKG
+  mounts, security flags or the ShellCore sleep gate.
+- The ShellUI watcher avoids new remote patches while this flag is set; it
+  checks before and after the shared kernel R/W lock and closes its process
+  event queue while quiescing. If shutdown is cancelled, the state flag clears
+  when a different state is observed and normal monitoring resumes.
+- Existing suspend/resume gates for 300/500/1000 are unchanged.
+- Hooks and resident code are **never unloaded** by a generic signal: the
+  kernel or ShellCore may still hold references to their memory.
+- klog reports `lifecycle: SHUTDOWN_ON_GOING` and
+  `lifecycle: left SHUTDOWN_ON_GOING`. These are state observations, not proof
+  of completed power-off or controller-wake compatibility.
+
+## Limits
+
+This is a precautionary hardening change, **not a hardware-verified fix**.
+The guard needs a successful state-100 poll; a sudden power cut, blocked
+scheduler, OS panic, or lost system-state visibility cannot be handled.
+The existing bounded ShellCore suspend gate remains unchanged; do not make
+the hook fail open without evidence that retained mount contexts are safe.
+SDK compilation and static tests cannot validate physical shutdown.
+
+For isolated PS5 13.60 qualification, preserve a known-working ELF for
+rollback. With other payload versions unchanged, test normal shutdown,
+front-button cold boot, controller-button power-on and rest/resume. Record
+klog state transitions and differentiate an actual failed power-off from a
+finished shutdown followed by controller wake failure. Do not autodeploy a
+candidate until those cycles are verified.

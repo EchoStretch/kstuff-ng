@@ -19,6 +19,7 @@
 #include "libkernel_getpid.h"
 #include "krw_lock.h"
 #include "shellui_patch.h"
+#include "fpkg_manager.h"
 #include "utils.h"
 
 enum { PID_LOOKUP_ERROR = -2, PID_NOT_FOUND = -1 };
@@ -681,11 +682,13 @@ static bool patch_new_shellui(pid_t pid, pid_t *patched_pid,
                               bool *blocked) {
     if (blocked)
         *blocked = false;
-    if (pid <= 0)
+    if (pid <= 0 || fpkg_manager_shutting_down())
         return false;
-    /* SDK kernel_get_proc and the patch helpers share the FPKG R/W pipe. */
+    /* Check a second time after taking the shared R/W lock. */
     kstuff_krw_lock();
     bool ok = false;
+    if (fpkg_manager_shutting_down())
+        goto out;
     uint64_t proc = kernel_get_proc(pid);
     if (!proc)
         goto out;
@@ -719,6 +722,18 @@ static void *shellui_patch_thread(void *arg) {
     int kq = -1;
 
     while (1) {
+        if (fpkg_manager_shutting_down()) {
+            /* Stop process discovery and remote patching during power-off.
+             * A cancelled shutdown resumes normal watcher operation. */
+            if (kq >= 0) {
+                close(kq);
+                kq = -1;
+            }
+            syscore_pid = -1;
+            retry_until_patched = true;
+            sleep(1);
+            continue;
+        }
         if (kq < 0) {
             kq = kqueue();
             if (kq < 0) {
