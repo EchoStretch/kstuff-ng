@@ -22,8 +22,10 @@ jobs:
           persist-credentials: false
           submodules: recursive
 
-      - name: Check full-shutdown lifecycle regression contracts
-        run: python3 -m unittest discover -s tests -p 'test_power_lifecycle.py' -v
+      - name: Check 13.60 lifecycle and firmware profile contracts
+        run: |
+          python3 -m unittest discover -s tests -p 'test_power_lifecycle.py' -v
+          python3 -m unittest discover -s tests -p 'test_fw1360_contract.py' -v
 
       - name: Install build tools
         run: |
