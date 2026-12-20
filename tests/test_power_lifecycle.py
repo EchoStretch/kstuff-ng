@@ -71,6 +71,7 @@ class FullShutdownContract(unittest.TestCase):
         self.assertIn("initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING", startup)
         self.assertLess(startup.index("initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING"),
                         startup.index("power_monitor_fail_closed(&g_power_monitor, 1)"))
+        self.assertIn("if(!fpkg_manager_shutting_down() && publish_ready(0))", startup)
         self.assertIn("return 1;", startup)
         self.assertIn("if(!fpkg_manager_shutting_down())", startup)
         self.assertIn("if(fpkg_monitor_rv > 0)", MAIN)

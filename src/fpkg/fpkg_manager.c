@@ -1408,7 +1408,9 @@ int fpkg_manager_start_power_monitor(void)
         else if(!system_state_allows_fpkg(initial_state))
             power_monitor_fail_closed(&g_power_monitor, 1);
     }
-    if(publish_ready(0))
+    /* Core readiness starts closed. Never issue a late kernel control write
+     * after the initial state sample has already identified full shutdown. */
+    if(!fpkg_manager_shutting_down() && publish_ready(0))
     {
         if(g_power_monitor.event_flag >= 0)
         {

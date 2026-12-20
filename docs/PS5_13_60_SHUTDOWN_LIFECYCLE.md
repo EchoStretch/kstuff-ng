@@ -78,3 +78,11 @@ before processing stale process events.
 An orphaned pending completion is explicitly marked FAILED rather than
 risking a stale READY response on shutdown. This path touches only the
 userland named event flag; it does not attempt kernel/A53 teardown.
+
+## Follow-up: skip readiness control write after initial shutdown detection
+
+If the very first monitor state sample already reports `SHUTDOWN_ON_GOING`,
+do not call `publish_ready(0)`: the installed core starts with FPKG readiness
+closed, and publishing OFF again would make an unnecessary kernel control
+transaction during console power-off. A later confirmed WORKING state
+revalidates and publishes FPKG readiness using the normal path.
