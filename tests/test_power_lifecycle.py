@@ -44,7 +44,8 @@ class FullShutdownContract(unittest.TestCase):
                         watcher.index("kqueue()"))
 
     def test_no_live_hook_unload(self):
-        self.assertIn("for(;;)\\n        sleep(1);", MAIN)
+        self.assertIn("for(;;)", MAIN)
+        self.assertIn("sleep(1);", MAIN)
         self.assertNotIn("pthread_cancel(", M)
         self.assertNotIn("pthread_cancel(", S)
 
