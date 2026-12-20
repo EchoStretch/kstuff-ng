@@ -30,6 +30,11 @@ class FullShutdownContract(unittest.TestCase):
         self.assertNotIn("restore_fpkg_ready(", branch)
         self.assertNotIn("a53_transport_", branch)
         self.assertIn("int shutting_down = state == SYSTEM_STATE_SHUTDOWN_ON_GOING", x)
+        self.assertIn("(was_shutting_down && state != SYSTEM_STATE_WORKING)", x)
+        lost = x.split("if(open_system_state_flag(&monitor->event_flag, &pattern))", 1)[1]
+        lost = lost.split("unsigned state = system_state(pattern)", 1)[0]
+        self.assertEqual(lost.count("if(!fpkg_manager_shutting_down())"), 2)
+        self.assertEqual(lost.count("power_monitor_fail_closed(monitor, 0)"), 2)
 
     def test_shellui_quiesces_and_checks_both_sides_of_lock(self):
         self.assertIn("int fpkg_manager_shutting_down(void);", H)

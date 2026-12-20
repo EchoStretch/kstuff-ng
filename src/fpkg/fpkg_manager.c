@@ -1122,8 +1122,13 @@ static void *power_monitor_main(void *arg)
         {
             if(open_system_state_flag(&monitor->event_flag, &pattern))
             {
-                power_monitor_fail_closed(monitor, 0);
-                poll_power_gate_request(monitor, 0, ~0U);
+                /* If shutdown was already seen, do not fall back into A53
+                 * cleanup when SceSystemStateMgrInfo disappears during off. */
+                if(!fpkg_manager_shutting_down())
+                {
+                    power_monitor_fail_closed(monitor, 0);
+                    poll_power_gate_request(monitor, 0, ~0U);
+                }
                 usleep(POWER_POLL_INTERVAL_US);
                 continue;
             }
@@ -1133,10 +1138,15 @@ static void *power_monitor_main(void *arg)
                                        EVENT_FLAG_WAITMODE_OR,
                                        &pattern) < 0)
         {
-            power_monitor_fail_closed(monitor, 0);
+            /* Preserve a previously observed shutdown across a lost event
+             * handle; only an actual WORKING observation may lift the guard. */
+            if(!fpkg_manager_shutting_down())
+            {
+                power_monitor_fail_closed(monitor, 0);
+                poll_power_gate_request(monitor, 0, ~0U);
+            }
             sceKernelCloseEventFlag(monitor->event_flag);
             monitor->event_flag = -1;
-            poll_power_gate_request(monitor, 0, ~0U);
             usleep(POWER_POLL_INTERVAL_US);
             continue;
         }
@@ -1144,7 +1154,10 @@ static void *power_monitor_main(void *arg)
         unsigned state = system_state(pattern);
         int working = system_state_allows_fpkg(state);
         int was_shutting_down = fpkg_manager_shutting_down();
-        int shutting_down = state == SYSTEM_STATE_SHUTDOWN_ON_GOING;
+        /* A later OFF/unknown state must not release shutdown quiescence.
+         * Resume only after the OS explicitly reports WORKING again. */
+        int shutting_down = state == SYSTEM_STATE_SHUTDOWN_ON_GOING ||
+                            (was_shutting_down && state != SYSTEM_STATE_WORKING);
         /* Publish before logging or any further work. */
         __atomic_store_n(&g_shutdown_in_progress, shutting_down, __ATOMIC_RELEASE);
         if(state != previous_state)

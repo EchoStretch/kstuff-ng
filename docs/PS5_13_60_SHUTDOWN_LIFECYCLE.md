@@ -20,8 +20,9 @@ during state 100 and invoke the A53 transport shutdown in the power transition.
   mounts, security flags or the ShellCore sleep gate.
 - The ShellUI watcher avoids new remote patches while this flag is set; it
   checks before and after the shared kernel R/W lock and closes its process
-  event queue while quiescing. If shutdown is cancelled, the state flag clears
-  when a different state is observed and normal monitoring resumes.
+  event queue while quiescing. The shutdown flag remains latched if the
+  event handle is lost or another non-working state follows. Only a confirmed
+  WORKING (1000) observation clears the flag after a cancelled shutdown.
 - Existing suspend/resume gates for 300/500/1000 are unchanged.
 - Hooks and resident code are **never unloaded** by a generic signal: the
   kernel or ShellCore may still hold references to their memory.
@@ -32,8 +33,10 @@ during state 100 and invoke the A53 transport shutdown in the power transition.
 ## Limits
 
 This is a precautionary hardening change, **not a hardware-verified fix**.
-The guard needs a successful state-100 poll; a sudden power cut, blocked
-scheduler, OS panic, or lost system-state visibility cannot be handled.
+The guard needs an initial successful state-100 poll; a sudden power cut,
+blocked scheduler, OS panic, or state loss before that observation cannot be
+handled. After state 100 has been seen, subsequent read/open failures do not
+re-enable FPKG operations.
 The existing bounded ShellCore suspend gate remains unchanged; do not make
 the hook fail open without evidence that retained mount contexts are safe.
 SDK compilation and static tests cannot validate physical shutdown.
