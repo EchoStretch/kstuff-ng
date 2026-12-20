@@ -36,6 +36,25 @@ class FullShutdownContract(unittest.TestCase):
         self.assertEqual(lost.count("if(!fpkg_manager_shutting_down())"), 2)
         self.assertEqual(lost.count("power_monitor_fail_closed(monitor, 0)"), 2)
 
+    def test_pending_power_gate_is_denied_during_shutdown(self):
+        helper = M.split("static void reject_power_gate_for_shutdown(", 1)[1].split(
+            "static int restore_sleep_security_flag(", 1)[0]
+        self.assertIn("monitor->resume_requested || monitor->completion_bits", helper)
+        self.assertIn("FPKG_RESUME_FAILED | FPKG_RESUME_IDLE", helper)
+        self.assertIn("sceKernelPollEventFlag(g_resume_gate, FPKG_POWER_REQUESTS", helper)
+        self.assertIn("complete_resume_gate_request(monitor, 0)", helper)
+        for forbidden in ("fpkg_manager_suspend(", "fpkg_manager_resume(",
+                          "prepare_suspend_contexts(", "restore_sleep_security_flag(",
+                          "clear_sleep_security_flag(", "a53_transport_",
+                          "kernel_copyin(", "kernel_copyout("):
+            self.assertNotIn(forbidden, helper)
+        monitor = M.split("static void *power_monitor_main(", 1)[1]
+        branch = monitor.split("if(shutting_down)", 1)[1].split(
+            "if(was_shutting_down)", 1)[0]
+        self.assertIn("reject_power_gate_for_shutdown(monitor);", branch)
+        self.assertLess(branch.index("reject_power_gate_for_shutdown(monitor);"),
+                        branch.index("continue;"))
+
     def test_reject_initial_install_if_shutdown_in_progress(self):
         prepare = M.split("int fpkg_manager_prepare_resume_gate(void)", 1)[1]
         self.assertIn("open_system_state_flag(&initial_state_flag, &initial_pattern)", prepare)

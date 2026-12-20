@@ -17,7 +17,9 @@ during state 100 and invoke the A53 transport shutdown in the power transition.
 
 - On observation of state 100, atomically publish a process-local shutdown
   flag and park the FPKG power monitor without touching A53, retained FPKG
-  mounts, security flags or the ShellCore sleep gate.
+  mounts or security flags. An outstanding ShellCore gate request is
+  answered with FAILED + ACK + IDLE (without any A53 or mount work), instead
+  of leaving ShellCore waiting up to the 60-second resume timeout.
 - The ShellUI watcher avoids new remote patches while this flag is set; it
   checks before and after the shared kernel R/W lock and closes its process
   event queue while quiescing. The shutdown flag remains latched if the
@@ -37,8 +39,10 @@ The guard needs an initial successful state-100 poll; a sudden power cut,
 blocked scheduler, OS panic, or state loss before that observation cannot be
 handled. After state 100 has been seen, subsequent read/open failures do not
 re-enable FPKG operations.
-The existing bounded ShellCore suspend gate remains unchanged; do not make
-the hook fail open without evidence that retained mount contexts are safe.
+The native ShellCore suspend/resume wrapper and its bounded timeouts remain
+unchanged. Only pending requests observed after full shutdown began are
+completed as FAILED, never as READY; do not make the hook fail open without
+evidence that retained mount contexts are safe.
 SDK compilation and static tests cannot validate physical shutdown.
 
 For isolated PS5 13.60 qualification, preserve a known-working ELF for

@@ -898,6 +898,46 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
     monitor->completion_bits = 0;
 }
 
+/* Pending ShellCore gates can otherwise wait for their 5 s suspend or
+ * 60 s resume timeout while power-off is underway. Reject only via event
+ * flags: no A53, mount, security flag, or regular resume activity. */
+static void reject_power_gate_for_shutdown(struct power_monitor_state *monitor)
+{
+    if(g_resume_gate < 0)
+        return;
+
+    /* Some requests were already claimed and their request bit cleared;
+     * a failed SetEventFlag can also leave a completion for retry. */
+    if(monitor->resume_requested || monitor->completion_bits)
+    {
+        monitor->completion_bits = FPKG_RESUME_ACK |
+                                   FPKG_RESUME_FAILED | FPKG_RESUME_IDLE;
+        complete_resume_gate_request(monitor, 0);
+        return;
+    }
+
+    uint64_t pending = 0;
+    if(sceKernelPollEventFlag(g_resume_gate, FPKG_POWER_REQUESTS,
+                               EVENT_FLAG_WAITMODE_OR, &pending) < 0)
+        return;
+    pending &= FPKG_POWER_REQUESTS;
+    if(!pending)
+        return;
+
+    if(sceKernelClearEventFlag(g_resume_gate,
+                              ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
+    {
+        /* FAILED must accompany ACK: stale READY must never authorize thaw. */
+        (void)sceKernelSetEventFlag(g_resume_gate, FPKG_RESUME_ACK |
+                                                   FPKG_RESUME_FAILED |
+                                                   FPKG_RESUME_IDLE);
+        return;
+    }
+    monitor->resume_requested = (int)pending;
+    monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+    complete_resume_gate_request(monitor, 0);
+}
+
 static int restore_sleep_security_flag(struct power_monitor_state *monitor)
 {
     if(!monitor->security_flag_restore_pending)
@@ -1171,9 +1211,10 @@ static void *power_monitor_main(void *arg)
             if(!was_shutting_down)
                 klog_printf("kstuff-ng: lifecycle: SHUTDOWN_ON_GOING; "
                             "quiescing FPKG/A53 and ShellUI patch work\n");
-            /* Full shutdown is not rest. Leave resident hooks mapped, but do
-             * not query mounts, mutate A53, or service the suspend/resume gate
-             * after OS power-off has begun. */
+            /* Full shutdown is not rest. Leave resident hooks mapped.
+             * Only reject outstanding gate requests, with no A53 or mount
+             * work, so ShellCore never waits 60 s for a doomed resume. */
+            reject_power_gate_for_shutdown(monitor);
             usleep(POWER_POLL_INTERVAL_US);
             continue;
         }
