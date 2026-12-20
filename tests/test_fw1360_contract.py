@@ -3,7 +3,6 @@
 These guards prevent accidental profile/timeout drift in future merges.
 They are not proof of A53 correctness or of physical PS5 power transitions.
 """
-import re
 import unittest
 from pathlib import Path
 
@@ -25,7 +24,7 @@ class Firmware1360Contracts(unittest.TestCase):
         offsets = source("src/core/offsets.c")
         profile = source("include/fpkg-firmware-profile.h")
         self.assertIn("case 0x1360: set_offsets_1360(); break;", offsets)
-        self.assertEqual(len(re.findall(r"\\{0x1360U,", profile)), 1)
+        self.assertEqual(profile.count("{0x1360U,"), 1)
         self.assertIn("0x6a3450U, 0x6a3e42U, 0x6a3b6cU", profile)
         self.assertIn("FPKG_VERIFY_SUCCESS_PACKED_STACK_150", profile)
         shellcore = source("src/core/shellcore_patches/13_60.h")
@@ -38,9 +37,9 @@ class Firmware1360Contracts(unittest.TestCase):
         self.assertIn('.firmware = 0x13600000U, .name = "13.60"', target)
         for console in ("RETAIL", "TESTKIT", "DEVKIT"):
             self.assertIn("0x13600000U, FPKG_TARGET_" + console + ", 64U", target)
-            entries = re.findall(
-                r"FPKG_MSGBUF_ENTRY\\(0x13600000U, FPKG_TARGET_" +
-                console + r",[^\\n]*\\)", transport)
+            entries = [line for line in transport.splitlines()
+                       if "FPKG_MSGBUF_ENTRY(0x13600000U, FPKG_TARGET_" +
+                       console + "," in line]
             self.assertEqual(len(entries), 1)
         # Retail and devkit have different firmware-specific msgbuf offsets.
         ret = next(line for line in transport.splitlines()
