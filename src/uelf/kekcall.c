@@ -126,6 +126,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         regs[RSI] = args[RDI];
         regs[RDX] = 48;
         regs[RIP] = (uint64_t)copyout;
+        return KEKCALL_ASYNC;
     }
     else if(nr == 2)
     {
@@ -136,6 +137,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         regs[RSI] = regs[RSP] + 48;
         regs[RDX] = 48;
         regs[RIP] = (uint64_t)copyin;
+        return KEKCALL_ASYNC;
     }
     else if(nr == 3)
     {
@@ -154,6 +156,7 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
         regs[RSI] = regs[RSP] + 64;
         regs[RDX] = 48;
         regs[RIP] = (uint64_t)copyin;
+        return KEKCALL_ASYNC;
     }
     else if(nr == 6)
     {
@@ -184,7 +187,11 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
     {
         if(args[RDI] == KSTUFF_SUD_MODE_QUERY)
         {
-            args[RAX] = (uint64_t)sud_query_thread(regs[RDI]);
+            int active = 0;
+            int err = sud_query_thread(regs[RDI], &active);
+            if(err)
+                return err;
+            args[RAX] = (uint64_t)active;
             return 0;
         }
         int err = sud_set_dispatch(regs[RDI], args[RDI], args[RSI],

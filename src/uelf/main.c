@@ -59,16 +59,21 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
 #define IS(which) (IS_FPKG(which) || IS_PS4(which))
     if(allow_kekcall && IS_FPKG(getppid))
     {
-        METRIC_INC(syscall_kekcall_dispatches);
         _Static_assert(RAX == 6, "kekcall argument prefix must end at RAX");
         uint64_t args[RAX + 1];
         uint64_t frame;
         if(kpeek64_checked(regs[RDI] + td_frame, &frame)
         || copy_from_kernel(args, frame, sizeof(args)))
             RETURN_HANDLE_SYSCALL();
-        if(try_schedule_fpkg_resume_worker(regs, args, args[RAX] >> 32))
+        uint32_t nr = args[RAX] >> 32;
+        if(nr != KSTUFF_KEKCALL_SET_SUD && try_dispatch_syscall_user(regs))
             RETURN_HANDLE_SYSCALL();
-        int err = handle_kekcall(regs, args, args[RAX]>>32);
+        METRIC_INC(syscall_kekcall_dispatches);
+        if(try_schedule_fpkg_resume_worker(regs, args, nr))
+            RETURN_HANDLE_SYSCALL();
+        int err = handle_kekcall(regs, args, nr);
+        if(err == KEKCALL_ASYNC)
+            RETURN_HANDLE_SYSCALL();
         if(err != ENOSYS)
         {
             if(!err && copy_u64_to_kernel(regs[RDI] + td_retval, args[RAX]))
@@ -79,7 +84,7 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
             RETURN_HANDLE_SYSCALL();
         }
     }
-    if(allow_kekcall && try_dispatch_syscall_user(regs))
+    else if(allow_kekcall && try_dispatch_syscall_user(regs))
         RETURN_HANDLE_SYSCALL();
     /* A failed execve keeps the old image and its SUD registration.  A
      * successful exec selects a fresh sysentvec; sud.c checks that pointer
@@ -92,7 +97,6 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     if(IS_FPKG(ioctl) || IS_PS4(ioctl))
     {
         METRIC_INC(syscall_ioctl_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
         handle_ioctl_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
@@ -352,7 +356,10 @@ void handle(uint64_t* regs)
     else if(!initial_from_user && !initial_from_copyio
          && intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
     {
-        uint32_t sysno = (uint32_t)kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
+        uint64_t frame = kpeek64(regs[RDI]+td_frame);
+        uint32_t sysno = (uint32_t)kpeek64(frame + iret_rax);
+        if(sysno == SYS_syscall || sysno == SYS___syscall)
+            sysno = (uint32_t)kpeek64(frame + iret_rdi);
         uint64_t proc = kpeek64(regs[RDI]+td_proc);
         uint64_t proc_sysent = kpeek64(proc + (uint64_t)p_sysent);
         uint32_t sv_size = (uint32_t)kpeek64(proc_sysent);

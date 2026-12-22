@@ -122,6 +122,8 @@ int copy_to_kernel(uint64_t dst, const void* src, uint64_t sz)
     return 0;
 }
 
+enum { USER_VA_LIMIT = 0x0000800000000000ull };
+
 static int virt2phys_user(uint64_t addr, int write, uint64_t* phys,
                           uint64_t* phys_limit)
 {
@@ -132,7 +134,7 @@ static int virt2phys_user(uint64_t addr, int write, uint64_t* phys,
     uint64_t pml = cr3_phys;
     for(int i = 39; i >= 12; i -= 9)
     {
-        if(pml >= ((1ull << 39) - (1ull << 12)))
+        if(pml > ((1ull << 39) - (1ull << 12)))
             return 0;
         uint64_t next_pml = *(uint64_t*)(DMEM + pml + ((addr & (0x1ffull << i)) >> (i - 3)));
         if((next_pml & req) != req)
@@ -141,6 +143,8 @@ static int virt2phys_user(uint64_t addr, int write, uint64_t* phys,
         {
             uint64_t addr1 = next_pml & ((1ull << 52) - (1ull << i));
             addr1 |= addr & ((1ull << i) - 1);
+            if(addr1 >= (1ull << 39))
+                return 0;
             *phys = addr1;
             *phys_limit = (addr1 | ((1ull << i) - 1)) + 1;
             return 1;
@@ -152,6 +156,8 @@ static int virt2phys_user(uint64_t addr, int write, uint64_t* phys,
 
 int copy_from_user_checked(void* dst, uint64_t src, uint64_t sz)
 {
+    if(src >= USER_VA_LIMIT || sz > USER_VA_LIMIT - src)
+        return EFAULT;
     char* p_dst = dst;
     while(sz)
     {
@@ -171,6 +177,8 @@ int copy_from_user_checked(void* dst, uint64_t src, uint64_t sz)
 
 int copy_to_user_checked(uint64_t dst, const void* src, uint64_t sz)
 {
+    if(dst >= USER_VA_LIMIT || sz > USER_VA_LIMIT - dst)
+        return EFAULT;
     /* Validate all destination pages before writing so a failing second page
      * cannot leave a partial write behind. */
     uint64_t check_dst = dst;

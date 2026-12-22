@@ -20,6 +20,7 @@ enum {
     SUD_EJUSTRETURN         = -2,
     SUD_PS5_R10_SENTINEL    = 0x515ca11ull,
     SUD_PROC_DYNLIB_OFF     = 0x3e8,
+    SUD_RFLAGS_CLEAR_MASK   = 0x500ull, /* PSL_T (0x100) | PSL_D (0x400) */
 };
 
 /* Kernel images assign proc+0x3e8 and check this field when deciding whether
@@ -84,10 +85,41 @@ static inline void sud_lookup_update_end(void)
 
 static inline void sud_publish_count_locked(size_t count)
 {
-    __atomic_store_n(&shared_area.sud_single_td,
-                     count == 1 ? shared_area.sud_slots[0].td : 0,
-                     __ATOMIC_RELAXED);
     __atomic_store_n(&shared_area.sud_active_count, count, __ATOMIC_RELAXED);
+}
+
+static inline void sud_slot_store_locked(size_t idx,
+                                         const struct kstuff_sud_slot *src)
+{
+    struct kstuff_sud_slot *dst = &shared_area.sud_slots[idx];
+    __atomic_store_n(&dst->td, src->td, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->proc, src->proc, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->allow_start, src->allow_start, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->allow_end, src->allow_end, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->selector, src->selector, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->handler, src->handler, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->active, src->active, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->pid, src->pid, __ATOMIC_RELAXED);
+}
+
+static inline void sud_slot_clear_fields_locked(size_t idx)
+{
+    static const struct kstuff_sud_slot zero = {0};
+    sud_slot_store_locked(idx, &zero);
+}
+
+static inline void sud_slot_load_relaxed(size_t idx,
+                                         struct kstuff_sud_slot *out)
+{
+    const struct kstuff_sud_slot *src = &shared_area.sud_slots[idx];
+    out->td = __atomic_load_n(&src->td, __ATOMIC_RELAXED);
+    out->proc = __atomic_load_n(&src->proc, __ATOMIC_RELAXED);
+    out->allow_start = __atomic_load_n(&src->allow_start, __ATOMIC_RELAXED);
+    out->allow_end = __atomic_load_n(&src->allow_end, __ATOMIC_RELAXED);
+    out->selector = __atomic_load_n(&src->selector, __ATOMIC_RELAXED);
+    out->handler = __atomic_load_n(&src->handler, __ATOMIC_RELAXED);
+    out->active = __atomic_load_n(&src->active, __ATOMIC_RELAXED);
+    out->pid = __atomic_load_n(&src->pid, __ATOMIC_RELAXED);
 }
 
 static inline int is_valid_user_addr(uint64_t addr)
@@ -133,9 +165,10 @@ static inline void sud_hash_insert_locked(uint64_t td, size_t idx)
     for(uint32_t probe = 0; probe < SHARED_SUD_HASH_BUCKETS; probe++)
     {
         uint32_t pos = (b + probe) & (SHARED_SUD_HASH_BUCKETS - 1);
-        if(shared_area.sud_hash[pos] == 0)
+        if(__atomic_load_n(&shared_area.sud_hash[pos], __ATOMIC_RELAXED) == 0)
         {
-            shared_area.sud_hash[pos] = (uint16_t)(idx + 1);
+            __atomic_store_n(&shared_area.sud_hash[pos], (uint16_t)(idx + 1),
+                             __ATOMIC_RELAXED);
             return;
         }
     }
@@ -144,7 +177,7 @@ static inline void sud_hash_insert_locked(uint64_t td, size_t idx)
 static inline void sud_hash_rebuild_locked(size_t count)
 {
     for(size_t b = 0; b < SHARED_SUD_HASH_BUCKETS; b++)
-        shared_area.sud_hash[b] = 0;
+        __atomic_store_n(&shared_area.sud_hash[b], 0, __ATOMIC_RELAXED);
     for(size_t i = 0; i < count; i++)
         sud_hash_insert_locked(shared_area.sud_slots[i].td, i);
 }
@@ -154,42 +187,47 @@ static inline void sud_clear_slot_locked(size_t i)
     size_t last = sud_count_locked() - 1;
     sud_lookup_update_begin();
     if(i != last)
-        shared_area.sud_slots[i] = shared_area.sud_slots[last];
-    shared_area.sud_slots[last] = (struct kstuff_sud_slot){0};
+    {
+        struct kstuff_sud_slot moved = shared_area.sud_slots[last];
+        sud_slot_store_locked(i, &moved);
+    }
+    sud_slot_clear_fields_locked(last);
     sud_hash_rebuild_locked(last);
     sud_publish_count_locked(last);
     sud_lookup_update_end();
 }
 
-int sud_query_thread(uint64_t td)
+int sud_query_thread(uint64_t td, int *active_out)
 {
+    *active_out = 0;
     if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
         return 0;
 
     td = sud_resolve_td(td);
     uint64_t proc = sud_resolve_proc(td);
     uint32_t pid = 0;
-    int have_pid = sud_resolve_pid(proc, &pid);
-    int active = 0;
-    sud_lock();
+    if(!proc || !sud_resolve_pid(proc, &pid))
+        return EFAULT;
     uint64_t current_sv = 0;
-    int have_sv = proc && !kpeek64_checked(proc + (uint64_t)p_sysent,
-                                            &current_sv);
+    if(kpeek64_checked(proc + (uint64_t)p_sysent, &current_sv))
+        return EFAULT;
+
+    sud_lock();
     for(size_t i = 0; i < sud_count_locked(); i++)
     {
         if(shared_area.sud_slots[i].active && shared_area.sud_slots[i].td == td)
         {
-            if(have_pid && have_sv && current_sv == shared_area.sud_sysentvec
+            if(current_sv == shared_area.sud_sysentvec
             && shared_area.sud_slots[i].proc == proc
             && shared_area.sud_slots[i].pid == pid)
-                active = 1;
-            else if(have_pid && have_sv)
+                *active_out = 1;
+            else
                 sud_clear_slot_locked(i);
             break;
         }
     }
     sud_unlock();
-    return active;
+    return 0;
 }
 
 int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
@@ -247,6 +285,11 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         err = EPERM;
         goto out;
     }
+    if(native_before != 0 && native_before != 1)
+    {
+        err = EOPNOTSUPP;
+        goto out;
+    }
 
     size_t match_idx = SHARED_SUD_SLOTS;
     for(size_t i = 0; i < sud_count_locked(); i++)
@@ -296,15 +339,18 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         int was_active = (match_idx < SHARED_SUD_SLOTS);
         struct kstuff_sud_slot old_slot = was_active
             ? shared_area.sud_slots[idx] : (struct kstuff_sud_slot){0};
+        struct kstuff_sud_slot new_slot = {
+            .td = td,
+            .proc = proc,
+            .allow_start = allow_start,
+            .allow_end = allow_end,
+            .selector = selector,
+            .handler = handler,
+            .active = 1,
+            .pid = pid,
+        };
         sud_lookup_update_begin();
-        shared_area.sud_slots[idx].td = td;
-        shared_area.sud_slots[idx].proc = proc;
-        shared_area.sud_slots[idx].pid = pid;
-        shared_area.sud_slots[idx].allow_start = allow_start;
-        shared_area.sud_slots[idx].allow_end = allow_end;
-        shared_area.sud_slots[idx].selector = selector;
-        shared_area.sud_slots[idx].handler = handler;
-        shared_area.sud_slots[idx].active = 1;
+        sud_slot_store_locked(idx, &new_slot);
         if(!was_active)
         {
             sud_hash_insert_locked(td, idx);
@@ -328,7 +374,7 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
                 if(was_active)
                 {
                     sud_lookup_update_begin();
-                    shared_area.sud_slots[idx] = old_slot;
+                    sud_slot_store_locked(idx, &old_slot);
                     sud_lookup_update_end();
                 }
                 else
@@ -346,10 +392,9 @@ out:
 
 void sud_clear_thread(uint64_t td)
 {
-    if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
+    if(!td || __atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
         return;
 
-    td = sud_resolve_td(td);
     sud_lock();
     for(size_t i = 0; i < sud_count_locked(); i++)
     {
@@ -364,24 +409,47 @@ void sud_clear_thread(uint64_t td)
 
 void sud_clear_proc(uint64_t td)
 {
-    if(__atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
+    if(!td || __atomic_load_n(&shared_area.sud_active_count, __ATOMIC_RELAXED) == 0)
         return;
 
-    td = sud_resolve_td(td);
     uint64_t proc = sud_resolve_proc(td);
     uint32_t pid = 0;
     int have_pid = sud_resolve_pid(proc, &pid);
     sud_lock();
-    for(size_t i = 0; i < sud_count_locked(); )
+    size_t count = sud_count_locked();
+    size_t write_idx = 0;
+    int removed = 0;
+    for(size_t i = 0; i < count; i++)
     {
         if(shared_area.sud_slots[i].td == td
             || (proc && shared_area.sud_slots[i].proc == proc
                 && (!have_pid || shared_area.sud_slots[i].pid == pid)))
         {
-            sud_clear_slot_locked(i);
+            removed = 1;
+            break;
         }
-        else
-            i++;
+    }
+    if(removed)
+    {
+        sud_lookup_update_begin();
+        for(size_t i = 0; i < count; i++)
+        {
+            if(shared_area.sud_slots[i].td == td
+                || (proc && shared_area.sud_slots[i].proc == proc
+                    && (!have_pid || shared_area.sud_slots[i].pid == pid)))
+                continue;
+            if(write_idx != i)
+            {
+                struct kstuff_sud_slot kept = shared_area.sud_slots[i];
+                sud_slot_store_locked(write_idx, &kept);
+            }
+            write_idx++;
+        }
+        for(size_t i = write_idx; i < count; i++)
+            sud_slot_clear_fields_locked(i);
+        sud_hash_rebuild_locked(write_idx);
+        sud_publish_count_locked(write_idx);
+        sud_lookup_update_end();
     }
     sud_unlock();
 }
@@ -405,24 +473,6 @@ int try_dispatch_syscall_user(uint64_t* regs)
 
     /* The syscall trap already supplies the current thread in RDI. */
     uint64_t td = regs[RDI];
-    /* With one SUD thread, other threads can bypass the shared lock.  A
-     * stable even generation makes this a conservative negative check. */
-    if(active == 1)
-    {
-        uint64_t seq = __atomic_load_n(&shared_area.sud_lookup_seq,
-                                       __ATOMIC_SEQ_CST);
-        if(!(seq & 1))
-        {
-            uint64_t only_td = __atomic_load_n(&shared_area.sud_single_td,
-                                                __ATOMIC_RELAXED);
-            size_t count = __atomic_load_n(&shared_area.sud_active_count,
-                                            __ATOMIC_RELAXED);
-            if(count == 1 && only_td != td
-            && seq == __atomic_load_n(&shared_area.sud_lookup_seq,
-                                      __ATOMIC_SEQ_CST))
-                return 0;
-        }
-    }
 
     struct kstuff_sud_slot slot;
     int found = 0;
@@ -453,7 +503,8 @@ int try_dispatch_syscall_user(uint64_t* regs)
             size_t idx = (size_t)(entry - 1);
             if(idx < count && idx < SHARED_SUD_SLOTS)
             {
-                struct kstuff_sud_slot cand = shared_area.sud_slots[idx];
+                struct kstuff_sud_slot cand;
+                sud_slot_load_relaxed(idx, &cand);
                 if(cand.td == td && cand.active)
                 {
                     slot = cand;
@@ -465,7 +516,7 @@ int try_dispatch_syscall_user(uint64_t* regs)
 
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint64_t seq2 = __atomic_load_n(&shared_area.sud_lookup_seq,
-                                        __ATOMIC_RELAXED);
+                                        __ATOMIC_SEQ_CST);
         if(seq1 == seq2)
         {
             resolved = 1;
@@ -577,6 +628,8 @@ int try_dispatch_syscall_user(uint64_t* regs)
     || copy_u32_from_kernel(&pcb_flags_val, p_pcb_flags))
         return sud_reject_syscall(regs);
 
+    uint64_t entry_rflags = user_frame.ctx.rflags & ~SUD_RFLAGS_CLEAR_MASK;
+
     /* Fast path: write directly when every destination PTE has P | R/W | U/S.
      * Slow path: route through kernel copyout() so untouched demand-paged stack
      * pages and COW mappings fault in properly while read-only/unmapped pages
@@ -590,7 +643,7 @@ int try_dispatch_syscall_user(uint64_t* regs)
             uint64_t pad1;
             uint64_t frame;
             uint64_t p_pcb_flags;
-            uint64_t pcb_flags_val;
+            uint64_t orig_rflags;
             uint64_t ctx_addr;
             uint64_t entry_rsp;
             uint64_t handler;
@@ -606,7 +659,7 @@ int try_dispatch_syscall_user(uint64_t* regs)
             .pad1 = 0,
             .frame = frame,
             .p_pcb_flags = p_pcb_flags,
-            .pcb_flags_val = pcb_flags_val,
+            .orig_rflags = user_frame.ctx.rflags,
             .ctx_addr = ctx_addr,
             .entry_rsp = entry_rsp,
             .handler = slot.handler,
@@ -629,11 +682,13 @@ int try_dispatch_syscall_user(uint64_t* regs)
         return sud_reject_syscall(regs);
     if(copy_u64_to_kernel(frame + iret_rdi, ctx_addr)
     || copy_u64_to_kernel(frame + iret_rsp, entry_rsp)
-    || copy_u64_to_kernel(frame + iret_rip, slot.handler))
+    || copy_u64_to_kernel(frame + iret_rip, slot.handler)
+    || copy_u64_to_kernel(frame + iret_eflags, entry_rflags))
     {
         (void)copy_u64_to_kernel(frame + iret_rdi, user_frame.ctx.rdi);
         (void)copy_u64_to_kernel(frame + iret_rsp, user_frame.ctx.rsp);
         (void)copy_u64_to_kernel(frame + iret_rip, user_frame.ctx.rip);
+        (void)copy_u64_to_kernel(frame + iret_eflags, user_frame.ctx.rflags);
         (void)copy_u32_to_kernel(p_pcb_flags, pcb_flags_val);
         return sud_reject_syscall(regs);
     }
@@ -652,7 +707,7 @@ void sud_handle_copyout_trap(uint64_t* regs)
         uint64_t pad1;
         uint64_t frame;
         uint64_t p_pcb_flags;
-        uint64_t pcb_flags_val;
+        uint64_t orig_rflags;
         uint64_t ctx_addr;
         uint64_t entry_rsp;
         uint64_t handler;
@@ -678,13 +733,16 @@ void sud_handle_copyout_trap(uint64_t* regs)
         (void)sud_reject_syscall(regs);
         return;
     }
+    uint64_t entry_rflags = tail.orig_rflags & ~SUD_RFLAGS_CLEAR_MASK;
     if(copy_u64_to_kernel(tail.frame + iret_rdi, tail.ctx_addr)
     || copy_u64_to_kernel(tail.frame + iret_rsp, tail.entry_rsp)
-    || copy_u64_to_kernel(tail.frame + iret_rip, tail.handler))
+    || copy_u64_to_kernel(tail.frame + iret_rip, tail.handler)
+    || copy_u64_to_kernel(tail.frame + iret_eflags, entry_rflags))
     {
         (void)copy_u64_to_kernel(tail.frame + iret_rdi, tail.orig_rdi);
         (void)copy_u64_to_kernel(tail.frame + iret_rsp, tail.orig_rsp);
         (void)copy_u64_to_kernel(tail.frame + iret_rip, tail.orig_rip);
+        (void)copy_u64_to_kernel(tail.frame + iret_eflags, tail.orig_rflags);
         (void)copy_u32_to_kernel(tail.p_pcb_flags, pcb_flags_val);
         (void)sud_reject_syscall(regs);
         return;

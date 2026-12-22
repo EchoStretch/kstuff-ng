@@ -1686,6 +1686,8 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     /* Keep each write within the known working 4 KiB pipe transfer limit. */
     copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
     munmap(comparison_table_data, 65536);
+    _Static_assert(SHARED_AREA_SIZE <= 32768,
+                   "shared_area_kernel must fit in comparison_table alignment slack");
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
         shared_area_kernel = comparison_table - SHARED_AREA_SIZE;
@@ -1914,8 +1916,13 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     for (int i = 0; i < ps5_sv_count && i < SUD_SYSCALL_LIMIT; i++)
     {
         uint64_t *sy_call = (uint64_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_call));
+        uint32_t *sy_thrcnt = (uint32_t*)(sud_ps5_sv_table + sizeof(struct sysent) * i + __builtin_offsetof(struct sysent, sy_thrcnt));
         if (*sy_call)
+        {
             *sy_call = offsets.syscall_cfi_table_jmp_int3;
+            if ((*sy_thrcnt & SY_THR_ABSENT) != 0)
+                *sy_thrcnt = SY_THR_STATIC;
+        }
     }
 
     memcpy(shellcore_ps5_sv_table, ps5_sv_table, ps5_sv_table_size);

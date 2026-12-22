@@ -17,13 +17,14 @@
  *   rdi = pointer to `struct kstuff_sud_context` pushed below the 128-byte red zone
  *   rsp = `ctx - 8` (`rsp % 16 == 8`, SysV x86-64 function-entry alignment) with
  *         the saved return address (`tf_rip`) pushed at `[rsp]`
+ *   TF and DF cleared in RFLAGS (original flags preserved in `ctx->rflags`)
  *
  * Return values (errno on failure):
  *   0          - success (or 0/1 in td_retval for KSTUFF_SUD_MODE_QUERY)
  *   EINVAL     - invalid mode, handler, allow range, or selector address
  *   EPERM      - process is not using the standard PS5 sysentvec (e.g. PS4 or ShellCore)
  *   EOPNOTSUPP - SUD not supported on this firmware
- *   ENOMEM     - all 128 SUD thread slots are currently occupied by live threads
+ *   ENOMEM     - all 256 SUD thread slots are currently occupied by live threads
  *   EFAULT     - kernel or user memory read/write failure
  *
  * Note: KSTUFF_SUD_MODE_OFF disables dispatch for the calling thread; the
