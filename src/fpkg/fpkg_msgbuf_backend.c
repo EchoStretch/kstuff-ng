@@ -108,6 +108,22 @@ static int read_dispatch_window(const struct fpkg_msgbuf_address_profile *profil
     return 0;
 }
 
+static void synthesize_devkit_dispatch_window(
+    const struct fpkg_msgbuf_address_profile *profile, uint8_t *window) {
+    const uint64_t hook[3] = {
+        0x01050030ULL, 0x28ULL, profile->handler_va,
+    };
+    memset(window, 0, MSGBUF_NEW_TABLE_SNAPSHOT_SIZE);
+    /* Devkit 13.60 rejects GET_MSGBUF reads of loader_el3_data, so the
+     * dispatch read, and with it the live-table checks in
+     * read_dispatch_window(), is skipped. Only two 24-byte copies are
+     * consumed on this path: the worker restores the hook entry from
+     * snapshot offset zero, and hook_source is taken from snapshot offset
+     * MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX. Everything else stays zero. */
+    memcpy(window, hook, sizeof(hook));
+    memcpy(window + MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX, hook, sizeof(hook));
+}
+
 static int msgbuf_install(void *context,
                            const struct fpkg_bootstrap_record *records,
                            uint32_t count) {
@@ -117,6 +133,9 @@ static int msgbuf_install(void *context,
         return -1;
     const size_t blob_size = (uintptr_t)fpkg_msgbuf_blob_common_end -
                             (uintptr_t)fpkg_msgbuf_blob_common_start;
+    const int devkit_readless =
+        profile->target == FPKG_TARGET_DEVKIT &&
+        profile->firmware == 0x13600000U;
     const uint64_t worker_pa = profile->worker_va + 0x87f00000ULL;
     const uint64_t dispatch_pa = profile->dispatch_entry_va + 0x87f00018ULL;
     const uint64_t publish_pa = dispatch_pa - 0x10U;
@@ -150,10 +169,18 @@ static int msgbuf_install(void *context,
         return FPKG_PATCH_FAILURE;
     }
     deci_payload = malloc(request_bytes);
-    if (!deci_payload ||
-        read_dispatch_window(profile, publish_pa,
-            deci_payload + sizeof(struct fpkg_bootstrap_deci_plan)) != 0)
+    if (!deci_payload)
         goto out;
+    if (devkit_readless) {
+        klog_printf("kstuff-ng: fpkg: devkit 13.60: bypassing blocked GET_MSGBUF "
+                    "dispatch read, restoring only the 0x%x-byte hook entry\n",
+                    (unsigned)MSGBUF_NEW_TABLE_PUBLISH_SIZE);
+        synthesize_devkit_dispatch_window(
+            profile, deci_payload + sizeof(struct fpkg_bootstrap_deci_plan));
+    } else if (read_dispatch_window(profile, publish_pa,
+               deci_payload + sizeof(struct fpkg_bootstrap_deci_plan)) != 0) {
+        goto out;
+    }
     blob = malloc(upload_size);
     if (!blob)
         goto out;
@@ -165,14 +192,17 @@ static int msgbuf_install(void *context,
     const struct fpkg_bootstrap_worker_config worker_config = {
         .request_bytes = request_bytes,
         .response_va = profile->response_va,
-        .restore_words = MSGBUF_NEW_TABLE_SNAPSHOT_SIZE / 8,
+        .restore_words = devkit_readless ?
+            MSGBUF_NEW_TABLE_PUBLISH_SIZE / 8U :
+            MSGBUF_NEW_TABLE_SNAPSHOT_SIZE / 8U,
         .restore_va = publish_pa - 0x87f00000ULL -
-                      MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX,
+                      (devkit_readless ? 0U :
+                       MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX),
     };
     memcpy(blob + FPKG_BOOTSTRAP_WORKER_CONFIG_OFF,
            &worker_config, sizeof(worker_config));
 
-    /* Preserve the original table in the DECI plan; publish only a
+    /* Preserve the original hook entry in the DECI plan; publish only a
      * stack copy of the three changed dispatch fields. */
     uint8_t hook_source[MSGBUF_NEW_TABLE_PUBLISH_SIZE];
     memcpy(hook_source, deci_payload + sizeof(struct fpkg_bootstrap_deci_plan) +
