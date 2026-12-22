@@ -1545,6 +1545,13 @@ static void fself_p3_dispatch(uint64_t* regs, int index, uint64_t td)
             ctx = 0;
         outcome = fself_p3_emulate_multi(ctx, request);
         break;
+    case FSELF_P3_OTHER:
+        // ReserveMemory (site 9, SM 0x600) and UnreserveMemory (site 10, SM 0x601): SAMU cannot serve a context
+        // it never created; the stock callers only check the zeroed status word, so answer success.
+        if((index == 9 || index == 10)
+        && __atomic_load_n(&shared_area.fself_p3.live_ctx, __ATOMIC_RELAXED))
+            outcome = FSELF_P3_EMULATED;
+        break;
     }
     const int load_kind = site->kind == FSELF_P3_LOAD_SEGMENT || site->kind == FSELF_P3_DECRYPT_BLOCK
                        || site->kind == FSELF_P3_DECRYPT_MULTI;
