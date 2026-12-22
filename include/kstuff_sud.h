@@ -30,6 +30,10 @@
  * Note: KSTUFF_SUD_MODE_OFF disables dispatch for the calling thread; the
  * process remains on the SUD sysentvec with the dynlib syscall flag set until
  * process exit.
+ *
+ * Note: only syscall numbers < 0x200 are hooked.  A raw foreign syscall with
+ * (uint32_t)rax == 0 (SYS_syscall) or 198 (SYS___syscall) bypasses SUD when
+ * (uint32_t)rdi falls in an unhooked [0x200, sv_size) slot.
  */
 
 enum {

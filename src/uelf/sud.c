@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/sysent.h>
 #include "sud.h"
 #include "shared_area.h"
 #include "structs.h"
@@ -30,7 +31,8 @@ static inline uint64_t sud_dynlib_allow_offset(uint64_t fw)
 {
     switch(fw)
     {
-    case 0x100: case 0x101: case 0x102: case 0x112: case 0x114:
+    case 0x100: case 0x101: case 0x102: case 0x105:
+    case 0x110: case 0x111: case 0x112: case 0x113: case 0x114:
     case 0x200: case 0x220: case 0x225: case 0x226: case 0x230:
     case 0x250: case 0x270:
     case 0x300: case 0x310: case 0x320: case 0x321:
@@ -122,6 +124,19 @@ static inline void sud_slot_load_relaxed(size_t idx,
     out->pid = __atomic_load_n(&src->pid, __ATOMIC_RELAXED);
 }
 
+/* PCB_FULL_IRET stays at pcb_flags (pcb + 0x100, or pcb + 0xc8 on <= 2.70)
+ * on every firmware.  10.00+ moved only PCB_DBREGS to pcb + 0x110, which is
+ * why get_current_pcb_flags_ptr_checked() adds 0x10 there; fast_syscall_common
+ * and cpu_switch still test PCB_FULL_IRET at the original offset. */
+static inline int sud_get_full_iret_flags_ptr_checked(uint64_t* p_flags)
+{
+    uint64_t pcb;
+    if(get_current_pcb_checked(&pcb))
+        return 1;
+    *p_flags = pcb + pcb_flags - (FWVER <= 0x270 ? 0x38 : 0);
+    return 0;
+}
+
 static inline int is_valid_user_addr(uint64_t addr)
 {
     return addr >= SUD_USER_VA_MIN && addr < SUD_USER_VA_LIMIT;
@@ -194,6 +209,39 @@ static inline void sud_clear_slot_locked(size_t i)
     sud_slot_clear_fields_locked(last);
     sud_hash_rebuild_locked(last);
     sud_publish_count_locked(last);
+    sud_lookup_update_end();
+}
+
+/* Remove every slot owned by td or by (proc, pid) in one pass, with one hash
+ * rebuild.  Caller holds sud_lock(). */
+static void sud_remove_matching_locked(uint64_t td, uint64_t proc,
+                                       int have_pid, uint32_t pid)
+{
+    size_t count = sud_count_locked();
+#define SUD_SLOT_MATCHES(i) \
+    ((td && shared_area.sud_slots[i].td == td) \
+     || (proc && shared_area.sud_slots[i].proc == proc \
+         && (!have_pid || shared_area.sud_slots[i].pid == pid)))
+    size_t i = 0;
+    while(i < count && !SUD_SLOT_MATCHES(i))
+        i++;
+    if(i == count)
+        return;
+    sud_lookup_update_begin();
+    size_t write_idx = i;
+    for(i++; i < count; i++)
+    {
+        if(SUD_SLOT_MATCHES(i))
+            continue;
+        struct kstuff_sud_slot kept = shared_area.sud_slots[i];
+        sud_slot_store_locked(write_idx, &kept);
+        write_idx++;
+    }
+#undef SUD_SLOT_MATCHES
+    for(i = write_idx; i < count; i++)
+        sud_slot_clear_fields_locked(i);
+    sud_hash_rebuild_locked(write_idx);
+    sud_publish_count_locked(write_idx);
     sud_lookup_update_end();
 }
 
@@ -290,6 +338,11 @@ int sud_set_dispatch(uint64_t td, uint64_t mode, uint64_t allow_start,
         err = EOPNOTSUPP;
         goto out;
     }
+    /* execve() kills sibling threads without SYS_thr_exit and keeps the same
+     * (proc, pid) but resets p_sysent.  Drop every slot of the previous image
+     * so a recycled struct thread pointer cannot reach its old handler. */
+    if(cur_sv != sud_sv)
+        sud_remove_matching_locked(0, proc, 1, pid);
 
     size_t match_idx = SHARED_SUD_SLOTS;
     for(size_t i = 0; i < sud_count_locked(); i++)
@@ -416,41 +469,7 @@ void sud_clear_proc(uint64_t td)
     uint32_t pid = 0;
     int have_pid = sud_resolve_pid(proc, &pid);
     sud_lock();
-    size_t count = sud_count_locked();
-    size_t write_idx = 0;
-    int removed = 0;
-    for(size_t i = 0; i < count; i++)
-    {
-        if(shared_area.sud_slots[i].td == td
-            || (proc && shared_area.sud_slots[i].proc == proc
-                && (!have_pid || shared_area.sud_slots[i].pid == pid)))
-        {
-            removed = 1;
-            break;
-        }
-    }
-    if(removed)
-    {
-        sud_lookup_update_begin();
-        for(size_t i = 0; i < count; i++)
-        {
-            if(shared_area.sud_slots[i].td == td
-                || (proc && shared_area.sud_slots[i].proc == proc
-                    && (!have_pid || shared_area.sud_slots[i].pid == pid)))
-                continue;
-            if(write_idx != i)
-            {
-                struct kstuff_sud_slot kept = shared_area.sud_slots[i];
-                sud_slot_store_locked(write_idx, &kept);
-            }
-            write_idx++;
-        }
-        for(size_t i = write_idx; i < count; i++)
-            sud_slot_clear_fields_locked(i);
-        sud_hash_rebuild_locked(write_idx);
-        sud_publish_count_locked(write_idx);
-        sud_lookup_update_end();
-    }
+    sud_remove_matching_locked(td, proc, have_pid, pid);
     sud_unlock();
 }
 
@@ -624,7 +643,7 @@ int try_dispatch_syscall_user(uint64_t* regs)
 
     uint64_t p_pcb_flags = 0;
     uint32_t pcb_flags_val = 0;
-    if(get_current_pcb_flags_ptr_checked(&p_pcb_flags)
+    if(sud_get_full_iret_flags_ptr_checked(&p_pcb_flags)
     || copy_u32_from_kernel(&pcb_flags_val, p_pcb_flags))
         return sud_reject_syscall(regs);
 
@@ -751,4 +770,25 @@ void sud_handle_copyout_trap(uint64_t* regs)
     regs[RAX] = (uint64_t)(int64_t)SUD_EJUSTRETURN;
     regs[RSP] += sizeof(uint64_t);
     regs[RIP] = (uint64_t)syscall_after;
+}
+
+/* sud_ps5_sv_table marks SY_THR_ABSENT entries < 0x200 as SY_THR_STATIC so
+ * foreign syscalls on those numbers reach SUD.  A call that SUD did not
+ * redirect must still behave as on stock: syscall_thread_enter returns ENOSYS
+ * without calling nosys/lkmnosys/lkmressys (which would raise SIGSYS). */
+int sud_return_enosys_if_absent(uint64_t* regs, uint64_t proc_sysent,
+                                uint64_t stock_sysent)
+{
+    uint64_t sud_sv = __atomic_load_n(&shared_area.sud_sysentvec, __ATOMIC_RELAXED);
+    if(!sud_sv || proc_sysent != sud_sv)
+        return 0;
+    uint32_t thrcnt = 0;
+    if(copy_u32_from_kernel(&thrcnt, stock_sysent
+                            + __builtin_offsetof(struct sysent, sy_thrcnt))
+    || !(thrcnt & SY_THR_ABSENT))
+        return 0;
+    regs[RAX] = ENOSYS;
+    regs[RSP] += sizeof(uint64_t);
+    regs[RIP] = (uint64_t)syscall_after;
+    return 1;
 }

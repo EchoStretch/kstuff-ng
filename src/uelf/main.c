@@ -366,9 +366,13 @@ void handle(uint64_t* regs)
         if(sysno >= sv_size)
             sysno = 0;
         int is_ps4 = (proc_sysent == (uint64_t)sysentvec_ps4);
-        regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + sysno * sizeof(struct sysent);
-        regs[RIP] = kpeek64(regs[RAX] + __builtin_offsetof(struct sysent, sy_call));
+        const uint64_t stock_sysent = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + sysno * sizeof(struct sysent);
+        regs[RAX] = stock_sysent;
+        regs[RIP] = kpeek64(stock_sysent + __builtin_offsetof(struct sysent, sy_call));
+        const uint64_t stock_call = regs[RIP];
         handle_syscall(regs, 1);
+        if(!is_ps4 && regs[RIP] == stock_call)
+            (void)sud_return_enosys_if_absent(regs, proc_sysent, stock_sysent);
     }
     else if(intno == 3 || initial_from_user || initial_from_copyio) //from userspace, or from copyin/copyout
     {
