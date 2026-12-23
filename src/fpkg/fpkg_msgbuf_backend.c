@@ -132,7 +132,13 @@ static int read_dispatch_window(const struct fpkg_msgbuf_address_profile *profil
 #define ALIAS_1423_RESP_OFF      0x4000U
 #define ALIAS_1423_T_TEST        0x88002E30ULL
 #define ALIAS_1423_T_EXEC        0x88002E38ULL
-#define ALIAS_1423_T_GATE        0x8801F2A0ULL
+/* L2[0x1CC] (VA 0x79800000) aliases PA 0x88000000 with AttrIdx4 Normal WB.
+ * Writing the dispatch gate through this cacheable alias keeps the A53
+ * data cache coherent with the low dispatch VA, even after a warm restart. */
+#define ALIAS_1423_L2_DISP_IDX   0x1CCU
+#define ALIAS_1423_L2_DISP_DESC  0x88000751ULL
+#define ALIAS_1423_T_L2_DISP     0x88002E50ULL
+#define ALIAS_1423_T_GATE        0x7981F2A0ULL
 
 static int alias_1423_read_u64(uint64_t va, uint64_t *out) {
     return a53_transport_alias_read_1423(va, ALIAS_1423_LANDING,
@@ -301,6 +307,31 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         }
     }
     {
+        uint64_t disp_desc = 0;
+        int ok = 0;
+        for (unsigned attempt = 1; attempt <= 3 && !ok; attempt++) {
+            if (a53_transport_alias_race_1423(ALIAS_1423_T_L2_DISP,
+                                              (uint32_t)ALIAS_1423_L2_DISP_DESC) != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias race failed\n");
+                return FPKG_PATCH_REBOOT_REQUIRED;
+            }
+            if (alias_1423_read_u64(ALIAS_1423_L2_TABLE_VA +
+                                    ALIAS_1423_L2_DISP_IDX * 8U,
+                                    &disp_desc) != 0)
+                break;
+            if (disp_desc == ALIAS_1423_L2_DISP_DESC)
+                ok = 1;
+            else
+                klog_printf("kstuff-ng: fpkg: alias-1423 dispatch alias race retry %u readback 0x%llx\n",
+                            attempt, (unsigned long long)disp_desc);
+        }
+        if (!ok) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias PTE readback 0x%llx\n",
+                        (unsigned long long)disp_desc);
+            return FPKG_PATCH_REBOOT_REQUIRED;
+        }
+    }
+    {
         uint32_t gate[6] = {0};
         int ok = 0;
         for (unsigned attempt = 1; attempt <= 3 && !ok; attempt++) {
@@ -309,10 +340,9 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                 klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch gate race failed\n");
                 return FPKG_PATCH_REBOOT_REQUIRED;
             }
-            /* The earlier dispatch snapshot can leave the dispatch cacheline
-             * resident in the A53 cache; the race store goes through the
-             * uncached G6 alias. Read 1.5 MiB of the image to evict it before
-             * reading the gate back through the low VA mapping. */
+            /* The gate write now goes through the cacheable 0x79800000 alias,
+             * so the low-VA readback and the A53 dispatcher see the new entry
+             * without relying on a cache eviction read. */
             {
                 uint8_t evict[16];
                 if (a53_transport_alias_read_1423(0x88100000ULL,
