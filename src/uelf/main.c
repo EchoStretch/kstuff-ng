@@ -43,6 +43,77 @@ extern char decryptMultipleSelfBlocks_epilogue[];
 extern char mprotect_fix_start[];
 #endif
 
+#if !defined(FREEBSD) && KSTUFF_KELF_NO_TF
+static void widen_mprotect_max_prot(uint64_t* regs)
+{
+    uint64_t td = regs[RDI];
+    uint64_t frame, proc, addr, len, prot;
+
+    if(copy_u64_from_kernel(&frame, td + td_frame) || !frame
+    || copy_u64_from_kernel(&proc, td + td_proc) || !proc
+    || copy_u64_from_kernel(&addr, frame + iret_rdi)
+    || copy_u64_from_kernel(&len, frame + iret_rsi)
+    || copy_u64_from_kernel(&prot, frame + iret_rdx)
+    || !len || addr + len < addr)
+        return;
+
+    // Wine maps image sections and then mprotects .text RX. The 14.x kernel
+    // rejects adding exec when the vmem entry's max_protection does not allow
+    // it, so widen max_protection first and let the stock mprotect run.
+    // UELF is a separate image and cannot call kstuff_widen_max_prot() from
+    // core_main, so the entry walk is repeated here with the same offsets.
+    uint64_t vmspace, entry;
+    if(copy_u64_from_kernel(&vmspace, proc + 0x200) || !vmspace
+    || copy_u64_from_kernel(&entry, vmspace + 0x1d0) || !entry)
+        return;
+
+    const uint16_t want = (uint16_t)((prot & 7) | 1);
+    int found = 0;
+    for(int depth = 0; entry && depth < 100000; depth++)
+    {
+        uint64_t start, end;
+        if(copy_u64_from_kernel(&start, entry + 0x20)
+        || copy_u64_from_kernel(&end, entry + 0x28))
+            return;
+        if(addr < start)
+        {
+            if(copy_u64_from_kernel(&entry, entry + 0x10))
+                return;
+        }
+        else if(addr >= end)
+        {
+            if(copy_u64_from_kernel(&entry, entry + 0x18))
+                return;
+        }
+        else
+        {
+            found = 1;
+            break;
+        }
+    }
+    if(!found)
+        return;
+
+    // vm_map entries are linked in address order. The field offsets match
+    // the vmem_entry layout used by kstuff_widen_max_prot() in core_main.c.
+    for(int count = 0; entry && count < 100000; count++)
+    {
+        uint64_t start, next;
+        uint16_t max_prot;
+        if(copy_u64_from_kernel(&start, entry + 0x20)
+        || start >= addr + len)
+            break;
+        if(copy_u64_from_kernel(&next, entry + 0x08)
+        || copy_u16_from_kernel(&max_prot, entry + 0x66))
+            return;
+        if(max_prot && (max_prot & want) != want
+        && copy_u16_to_kernel(entry + 0x66, (uint16_t)(max_prot | want)))
+            return;
+        entry = next;
+    }
+}
+#endif
+
 void handle_syscall(uint64_t* regs, int allow_kekcall)
 {
     METRIC_TIME_START(start_cycles);
@@ -86,6 +157,15 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
         RETURN_HANDLE_SYSCALL();
     }
 #ifndef FREEBSD
+#if KSTUFF_KELF_NO_TF
+    if(IS(mprotect))
+    {
+        METRIC_INC(syscall_fix_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_MPROTECT);
+        widen_mprotect_max_prot(regs);
+        RETURN_HANDLE_SYSCALL();
+    }
+#else
     if(IS(mprotect) || IS_FPKG(mdbg_call))
     {
         METRIC_INC(syscall_fix_dispatches);
@@ -93,6 +173,7 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
         handle_syscall_fix(regs);
         RETURN_HANDLE_SYSCALL();
     }
+#endif
     if(IS(nmount))
     {
         int is_fpkg = 0;

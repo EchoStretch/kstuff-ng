@@ -2057,17 +2057,25 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 
 #ifdef USE_INT3_SYSCALL_HOOK
 #if KSTUFF_KELF_NO_TF
-    // Every other hook arms kernel debug-register breakpoints, whose #DB never comes back on 14.xx; only the getppid kekcall gate is safe.
-    static const int syscalls_to_hook_for_ps4[] = { SYS_getppid };
-    static const int syscalls_to_hook_for_ps5[] = { SYS_getppid };
+    // Every other hook arms kernel debug-register breakpoints, whose #DB never
+    // comes back on 14.xx. Only the getppid kekcall gate and the mprotect
+    // max_prot gate avoid debug registers.
+    static const int syscalls_to_hook_for_ps4[] = {
+        SYS_getppid,
+        SYS_mprotect
+    };
+    static const int syscalls_to_hook_for_ps5[] = {
+        SYS_getppid,
+        SYS_mprotect
+    };
 #if KSTUFF_FPKG_P2
     // FPKG nmount arms the SblPfs:sx poison and its exit frame disarms it; neither touches a debug register.
     static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_nmount, SYS_unmount };
 #else
     static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid };
 #endif
-    static const int num_syscalls_to_hook_for_ps4 = 1;
-    static const int num_syscalls_to_hook_for_ps5 = 1;
+    static const int num_syscalls_to_hook_for_ps4 = sizeof(syscalls_to_hook_for_ps4) / sizeof(syscalls_to_hook_for_ps4[0]);
+    static const int num_syscalls_to_hook_for_ps5 = sizeof(syscalls_to_hook_for_ps5) / sizeof(syscalls_to_hook_for_ps5[0]);
     static const int num_extra_syscalls_to_hook_for_shellcore = sizeof(extra_syscalls_to_hook_for_shellcore) / sizeof(extra_syscalls_to_hook_for_shellcore[0]);
 #else
     static const int syscalls_to_hook_for_ps4[] = {
