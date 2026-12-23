@@ -126,16 +126,22 @@ release firmware range.
 - Loaded via ElNino -> elfldr 9021: ShellUI patched, `FPKG patch installed
   successfully` (alias-1423 worker status=0, index=74, verified=74,
   publications=4).
-- One earlier run of the same branch reported `CRITICAL FPKG install error:
-  A53 state may be modified; reboot is required` (FPKG disabled); after a
-  reboot the next run succeeded (timing flake, not reproduced).
-- Real game package: Minecraft `PPSA17221` (01.008.000, content
-  `UP4433-PPSA17221_00-MINECRAFTPS50000`) installed through the console's
-  native installer (`sceAppInstUtilInstallByPackage`) from a standalone
-  payload after loading kstuff (ShadowMountPlus was loaded only later for log
-  debugging and was not used for the install), and launched fine. Kernel log
-  shows the no-TF FPKG emulation lines (`... emulated ... v=0x0`) during the
-  launch.
+- **Retry note:** the `alias-1423 gate readback mismatch: 1200021 0 30 0
+  111908 0` -> `CRITICAL FPKG install error: A53 state may be modified;
+  reboot is required` failure (FPKG disabled) happened 4 consecutive times
+  after normal Restart reboots (diag and non-diag builds, including a 30 s
+  wait before loading). It only succeeded again after a full power-off
+  (Turn Off PS5, wait ~30 s, power on): a soft Restart does not appear to
+  clear the A53 state.
+- Real game package, kstuff-only (no ShadowMountPlus at any point): Minecraft
+  `PPSA17221` (01.008.000, content `UP4433-PPSA17221_00-MINECRAFTPS50000`) was
+  installed by a standalone payload calling
+  `sceAppInstUtilInstallByPackage` directly on
+  `/user/data/pkgs/Minecraft.PPSA17221.01.08.pkg` (Initialize 0,
+  InstallByPackage 0, transferring -> promoting -> INSTALL OK in 12.5 s), then
+  launched from the home screen and ran fine. Kernel log shows
+  `sys_execve(PPSA17221, appid=24) end`, SplashScreen -> AppScreen, save data
+  init.
 - GTA VI `PPSA01547` (01.003.001) still fails at launch: `[NPDRM] del
   EP1004-PPSA01547_00-GRANDTHEFTAUTO00` -> `PrepareProcessLaunchPkg() ret =
   80a4000c` ("The data is corrupted"). Missing no-TF npdrm ioctl/licence
