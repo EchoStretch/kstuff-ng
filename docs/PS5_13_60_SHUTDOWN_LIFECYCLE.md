@@ -34,7 +34,12 @@ during state 100 and invoke the A53 transport shutdown in the power transition.
 
 ## Limits
 
-This is a precautionary hardening change, **not a hardware-verified fix**.
+This was initially implemented as precautionary hardening. On
+2026-12-23, the PS5 13.60 user reported that the updated build had been
+tested and was working. Detailed test logs and independent reproduction of
+the original wake issue were not provided, so this is a positive field
+report, not proof of root cause or comprehensive hardware validation.
+
 The guard needs an initial successful state-100 poll; a sudden power cut,
 blocked scheduler, OS panic, or state loss before that observation cannot be
 handled. After state 100 has been seen, subsequent read/open failures do not
