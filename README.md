@@ -121,6 +121,26 @@ intentionally skips the normal debug-register/crypto hook paths, actual FPKG
 mount/launch testing is still required, and it is not part of the declared
 release firmware range.
 
+#### 14.23 hardware test (retail PS5, FW 14.23 r230729, 2026-12-23)
+
+- Loaded via ElNino -> elfldr 9021: ShellUI patched, `FPKG patch installed
+  successfully` (alias-1423 worker status=0, index=74, verified=74,
+  publications=4).
+- One earlier run of the same branch reported `CRITICAL FPKG install error:
+  A53 state may be modified; reboot is required` (FPKG disabled); after a
+  reboot the next run succeeded (timing flake, not reproduced).
+- Real game package: Minecraft `PPSA17221` (01.008.000, content
+  `UP4433-PPSA17221_00-MINECRAFTPS50000`) installed through the console's
+  native installer (`sceAppInstUtilInstallByPackage`) from a standalone
+  payload after loading kstuff (ShadowMountPlus was loaded only later for log
+  debugging and was not used for the install), and launched fine. Kernel log
+  shows the no-TF FPKG emulation lines (`... emulated ... v=0x0`) during the
+  launch.
+- GTA VI `PPSA01547` (01.003.001) still fails at launch: `[NPDRM] del
+  EP1004-PPSA01547_00-GRANDTHEFTAUTO00` -> `PrepareProcessLaunchPkg() ret =
+  80a4000c` ("The data is corrupted"). Missing no-TF npdrm ioctl/licence
+  emulation suspected.
+
 
 ## v1.05 highlights
 
