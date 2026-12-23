@@ -96,8 +96,8 @@ body:
     id: logs
     attributes:
       label: Logs (klog)
-      description: Paste or attach relevant klog output (especially `kstuff-ng:`, `fpkg:`, and `fpkg-resume:` lines). If unavailable (e.g. instant KP), briefly state why.
-      render: text
+      description: Paste or drag-and-drop relevant klog output (especially `kstuff-ng:`, `fpkg:`, and `fpkg-resume:` lines). If unavailable (e.g. instant KP), briefly state why.
+      placeholder: "Paste klog output (wrap in ``` for readability) or drag-and-drop a .txt/.log file here."
     validations:
       required: false
 
