@@ -44,17 +44,51 @@ extern char mprotect_fix_start[];
 #endif
 
 #if !defined(FREEBSD) && KSTUFF_KELF_NO_TF
+// Indirect syscall(SYS_mprotect, ...) / __syscall(...) enter via SYS_syscall /
+// SYS___syscall; the ABI-fixed numbers are 0 and 198 on FreeBSD/PS5.
+#ifndef SYS_syscall
+#define SYS_syscall 0
+#endif
+#ifndef SYS___syscall
+#define SYS___syscall 198
+#endif
 static void widen_mprotect_max_prot(uint64_t* regs)
 {
+    // proc+0x200 / vmspace+0x1d0 below are the 6.00+ layout; gate like the other
+    // no-TF features (P2/P3 in core_main) so an older root offset is never walked.
+    if(FWVER < 0x1400)
+        return;
+
     uint64_t td = regs[RDI];
-    uint64_t frame, proc, addr, len, prot;
+    uint64_t frame, proc, nr, addr, len, prot;
 
     if(copy_u64_from_kernel(&frame, td + td_frame) || !frame
     || copy_u64_from_kernel(&proc, td + td_proc) || !proc
-    || copy_u64_from_kernel(&addr, frame + iret_rdi)
-    || copy_u64_from_kernel(&len, frame + iret_rsi)
-    || copy_u64_from_kernel(&prot, frame + iret_rdx)
-    || !len || addr + len < addr)
+    || copy_u64_from_kernel(&nr, frame + iret_rax))
+        return;
+
+    // A direct `syscall` leaves addr/len/prot in rdi/rsi/rdx. An indirect
+    // syscall(SYS_mprotect, ...) leaves the real number in rdi and shifts the
+    // args by one, so prot lands in r10. Decode by the original number or the
+    // walk looks up garbage (the syscall number) and never widens anything.
+    if(nr == SYS_syscall || nr == SYS___syscall)
+    {
+        if(copy_u64_from_kernel(&addr, frame + iret_rsi)
+        || copy_u64_from_kernel(&len,  frame + iret_rdx)
+        || copy_u64_from_kernel(&prot, frame + iret_r10))
+            return;
+    }
+    else if(copy_u64_from_kernel(&addr, frame + iret_rdi)
+    || copy_u64_from_kernel(&len,  frame + iret_rsi)
+    || copy_u64_from_kernel(&prot, frame + iret_rdx))
+        return;
+
+    if(!len || addr + len < addr)
+        return;
+
+    // PROT_NONE can never exceed max_protection, so the kernel's check cannot
+    // fail; skip the walk instead of ORing READ into every covered entry.
+    if((prot & 7) == 0)
         return;
 
     // Wine maps image sections and then mprotects .text RX. The 14.x kernel
@@ -67,9 +101,14 @@ static void widen_mprotect_max_prot(uint64_t* regs)
     || copy_u64_from_kernel(&entry, vmspace + 0x1d0) || !entry)
         return;
 
+    // READ is always included (| 1): the core helper widens for kstuff's own RX
+    // remote calls, and an exec-only request still needs READ on PS5 text pages.
     const uint16_t want = (uint16_t)((prot & 7) | 1);
+    // Lock-free walk of a live map: bound both the descent and the forward walk
+    // so a tree transiently cyclic under a concurrent splay rotation (Wine/HEN
+    // remapping) costs at most a few thousand page walks, not ~200k, in-trap.
     int found = 0;
-    for(int depth = 0; entry && depth < 100000; depth++)
+    for(int depth = 0; entry && depth < 4096; depth++)
     {
         uint64_t start, end;
         if(copy_u64_from_kernel(&start, entry + 0x20)
@@ -96,7 +135,7 @@ static void widen_mprotect_max_prot(uint64_t* regs)
 
     // vm_map entries are linked in address order. The field offsets match
     // the vmem_entry layout used by kstuff_widen_max_prot() in core_main.c.
-    for(int count = 0; entry && count < 100000; count++)
+    for(int count = 0; entry && count < 4096; count++)
     {
         uint64_t start, next;
         uint16_t max_prot;
