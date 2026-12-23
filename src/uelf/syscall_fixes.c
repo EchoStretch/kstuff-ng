@@ -15,7 +15,7 @@ static uint64_t dbgregs_for_syscall_fix[6] = {
 static void fix_app_wire_flag(uint64_t* regs)
 {
     uint64_t fw = FWVER;
-    if(fw < 0x100 || fw > 0x1422)
+    if(fw < 0x100 || fw > 0x1423)
         return;
 
     /* Derived from application_on_exec_switched_vmspace and _exec_self_imgact. */
