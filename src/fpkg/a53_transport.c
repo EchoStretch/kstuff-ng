@@ -2263,7 +2263,9 @@ int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
     const uint64_t expected_target = profile ?
         profile->worker_va + 0x87f00000ULL : 0;
     if (!profile || !msgbuf_firmware_supported(firmware) ||
-        firmware > 0x14200000U ||
+        /* 14.20 measured: reads work but far-writes never reach the A53,
+         * same closed aperture as 14.23 — both install via alias-L2. */
+        firmware > 0x14100000U ||
         target != expected_target ||
         target < MSGBUF_DECI_PREFIX_SIZE ||
         target + source_size > ((expected_target + 0xfffU) & ~0xfffULL)) {
