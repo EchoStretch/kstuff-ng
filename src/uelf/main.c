@@ -135,12 +135,27 @@ static void widen_mprotect_max_prot(uint64_t* regs)
 
     // vm_map entries are linked in address order. The field offsets match
     // the vmem_entry layout used by kstuff_widen_max_prot() in core_main.c.
+    // The walk follows entry+0x08 through a live, lock-free map, so re-validate
+    // each node before writing max_protection: a torn/stale `next` caught mid
+    // splay-rotation can land on a mapped-but-unrelated kernel allocation, and
+    // a blind 2-byte write there corrupts it -> later panic. Only widen a node
+    // that is internally consistent (start < end), genuinely overlaps the
+    // target range (start < addr+len && end > addr), and advances the walk
+    // forward (start strictly increasing); anything else stops the walk. Every
+    // node of a well-formed address-ordered chain passes, so the RX-widen
+    // behavior is unchanged.
+    uint64_t prev_start = 0;
+    int walked = 0;
     for(int count = 0; entry && count < 4096; count++)
     {
-        uint64_t start, next;
+        uint64_t start, end, next;
         uint16_t max_prot;
         if(copy_u64_from_kernel(&start, entry + 0x20)
-        || start >= addr + len)
+        || copy_u64_from_kernel(&end, entry + 0x28))
+            return;
+        if(start >= addr + len)
+            break;
+        if(start >= end || end <= addr || (walked && start <= prev_start))
             break;
         if(copy_u64_from_kernel(&next, entry + 0x08)
         || copy_u16_from_kernel(&max_prot, entry + 0x66))
@@ -148,6 +163,8 @@ static void widen_mprotect_max_prot(uint64_t* regs)
         if(max_prot && (max_prot & want) != want
         && copy_u16_to_kernel(entry + 0x66, (uint16_t)(max_prot | want)))
             return;
+        prev_start = start;
+        walked = 1;
         entry = next;
     }
 }
