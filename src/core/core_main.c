@@ -1871,17 +1871,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             size = 0x4000;
         kmemzero((void*)(shadow_kernel + offset), size);
     }
-#if KSTUFF_FSELF_P3
-    // Allocated here because the pool is frozen by the time the P3 lock is published.
-    uint64_t pin_tables[2];
-    pin_tables[0] = (uint64_t)kmalloc(SHARED_FSELF_P3_PIN_BITMAP_SIZE + 0x2000);
-    pin_tables[1] = align_up(pin_tables[0] + SHARED_FSELF_P3_PIN_BITMAP_SIZE, 0x1000);
-    for(size_t offset = 0; offset < SHARED_FSELF_P3_PIN_BITMAP_SIZE; offset += 0x4000)
-        kmemzero((void*)(pin_tables[0] + offset), 0x4000);
-    if(copyin(shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fself_p3.pin_bitmap),
-              pin_tables, sizeof(pin_tables)) != sizeof(pin_tables))
-        die();
-#endif
     uint64_t shadow_slot = (uint64_t)
         &((struct shared_area_layout*)shared_area_kernel)->fpkg_resume_shadow_kernel;
     if(copyin(shadow_slot, &shadow_kernel, sizeof(shadow_kernel)) != sizeof(shadow_kernel))
