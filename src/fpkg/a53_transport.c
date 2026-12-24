@@ -1550,7 +1550,8 @@ _Static_assert(MSGBUF_DMA_SOURCE_PA ==
 
 static int msgbuf_firmware_supported(uint32_t firmware) {
     return (firmware >= 0x11600000U && firmware <= 0x13600000U) ||
-           firmware == 0x14000000U || firmware == 0x14100000U;
+           firmware == 0x14000000U || firmware == 0x14100000U ||
+           firmware == 0x14200000U;
 }
 
 static int direct_lane_layout_supported(void) {
@@ -2262,7 +2263,7 @@ int a53_transport_msgbuf_far_write(uint32_t firmware, uint64_t target,
     const uint64_t expected_target = profile ?
         profile->worker_va + 0x87f00000ULL : 0;
     if (!profile || !msgbuf_firmware_supported(firmware) ||
-        firmware > 0x14100000U ||
+        firmware > 0x14200000U ||
         target != expected_target ||
         target < MSGBUF_DECI_PREFIX_SIZE ||
         target + source_size > ((expected_target + 0xfffU) & ~0xfffULL)) {
