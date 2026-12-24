@@ -37,11 +37,11 @@
     FPKG_MSGBUF_ENTRY(0x14100000U, FPKG_TARGET_RETAIL, 0x88011860ULL, 0x123608ULL, 0x11f258ULL, 0x1115f4ULL, 0x111768ULL, 0x110e20ULL, 0x10f740ULL)
 #endif
 #if FPKG_ENABLE_FW_14_PLUS
-    /* 14.20: worker/dispatch/response VAs are shared with 14.10 and 14.23;
-     * the stub and handler VAs reuse the 14.10 placement. read_dispatch_window
-     * verifies these against the live A53 dispatch table before any write, so
-     * a 14.20 SAK that matches the 14.23 placement fails closed instead. */
-    FPKG_MSGBUF_ENTRY(0x14200000U, FPKG_TARGET_RETAIL, 0x88011860ULL, 0x123608ULL, 0x11f258ULL, 0x1115f4ULL, 0x111768ULL, 0x110e20ULL, 0x10f740ULL)
+    /* 14.20: measured on hardware — the live A53 dispatch table returned
+     * handler 0x111698 for GET_BACKTRACE (type 0x01050030), matching the
+     * 14.23 placement, so the stub and handler VAs reuse the 14.23 row.
+     * Worker, dispatch and response VAs are shared with 14.10/14.23. */
+    FPKG_MSGBUF_ENTRY(0x14200000U, FPKG_TARGET_RETAIL, 0x88011904ULL, 0x123608ULL, 0x11f258ULL, 0x111698ULL, 0x11180cULL, 0x110ec4ULL, 0x10f740ULL)
 #endif
 #if FPKG_ENABLE_FW_14_PLUS
     FPKG_MSGBUF_ENTRY(0x14230000U, FPKG_TARGET_RETAIL, 0x88011904ULL, 0x123608ULL, 0x11f258ULL, 0x111698ULL, 0x11180cULL, 0x110ec4ULL, 0x10f740ULL)
