@@ -42,6 +42,12 @@ static struct shellcore_patch shellcore_patches_1423_retail[] = {
     {0x7D3378, "\xeb", 1}, // PS4 PKG Installer Patch 4
     {0x7D70E2, "\xeb", 1}, // PS5 PKG Installer Patch 4
     {0x7DB6F0, "\x48\x31\xc0\xc3", 4}, // PKG Installer
+
+    // Launch gate: ignore trophy recovery/install failures (e.g. invalid or
+    // encrypted TRP/UCP in a dumped FPKG). Otherwise ShellCore's trophyCheck()
+    // aborts PrepareProcessLaunchPkg with 0x80a4000c (HDD_DATA_CORRUPTED).
+    {0x7F9F1C, "\x31\xc0\x90\x90\x90\x90", 6}, // js -> xor eax,eax; nop4 (trophyCheck failure)
+    {0x820F4B, "\x90\x90", 2}, // js -> nop2 (trophyInstall failure)
 };
 
 static struct shellcore_patch shellcore_patches_1423_testkit[] = {
