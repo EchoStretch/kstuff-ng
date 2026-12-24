@@ -2,7 +2,7 @@ name: Build and release
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/14.00-no-tf]
   pull_request:
   release:
     types: [published]
@@ -10,6 +10,11 @@ on:
 
 permissions:
   contents: read
+
+# A newer push cancels the older run, so a slow old build can never overwrite the evergreen release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   build:
@@ -129,3 +134,46 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
         run: gh release upload "$TAG" dist/kstuff.elf dist/kstuff.elf.sha256 --clobber
+
+  evergreen:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/14.00-no-tf'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built payload
+        uses: actions/download-artifact@v4
+        with:
+          name: kstuff-elf
+          path: dist
+
+      - name: Verify downloaded payload
+        run: cd dist && sha256sum --check kstuff.elf.sha256
+
+      - name: Update evergreen release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: evergreen
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          {
+            printf 'Automated build of the latest commit on `%s`.\n\n' "$GITHUB_REF_NAME"
+            printf -- '- Commit: %s %s\n' "$GITHUB_SHA" "${COMMIT_MESSAGE%%$'\n'*}"
+            printf -- '- SHA-256: `%s`\n' "$(cut -d' ' -f1 dist/kstuff.elf.sha256)"
+            printf -- '- Build log: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > notes.md
+          title="Evergreen (${GITHUB_REF_NAME} @ ${GITHUB_SHA::7})"
+
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true --silent
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          fi
+
+          if ! gh release view "$TAG" > /dev/null; then
+            gh release create "$TAG" --verify-tag --prerelease --title "$title" --notes-file notes.md
+          fi
+          gh release upload "$TAG" dist/kstuff.elf dist/kstuff.elf.sha256 --clobber
+          gh release edit "$TAG" --title "$title" --notes-file notes.md
