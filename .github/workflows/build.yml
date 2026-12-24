@@ -11,10 +11,10 @@ on:
 permissions:
   contents: read
 
-# A newer push cancels the older run, so a slow old build can never overwrite the evergreen release.
+# A newer run cancels the older one, so a slow old build can never overwrite the evergreen release.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -136,7 +136,7 @@ jobs:
         run: gh release upload "$TAG" dist/kstuff.elf dist/kstuff.elf.sha256 --clobber
 
   evergreen:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/14.00-no-tf'
+    if: github.ref == 'refs/heads/feat/14.00-no-tf'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -156,11 +156,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: evergreen
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          commit_message="$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0]')"
           {
             printf 'Automated build of the latest commit on `%s`.\n\n' "$GITHUB_REF_NAME"
-            printf -- '- Commit: %s %s\n' "$GITHUB_SHA" "${COMMIT_MESSAGE%%$'\n'*}"
+            printf -- '- Commit: %s %s\n' "$GITHUB_SHA" "$commit_message"
             printf -- '- SHA-256: `%s`\n' "$(cut -d' ' -f1 dist/kstuff.elf.sha256)"
             printf -- '- Build log: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
           } > notes.md
