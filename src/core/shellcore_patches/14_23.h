@@ -19,6 +19,13 @@ static struct shellcore_patch shellcore_patches_1423_retail[] = {
 
     {0x81F650, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
 
+    // SetEndTime: force the no-expiry branch (jz 0x80E47C -> jmp 0x80E47C).
+    // A genuine time-limited RIF (e.g. an expired PS Plus entitlement) verifies natively and
+    // shadows an fPKG's fake RIF; without this its past endTimestamp makes SetEndTime return
+    // 0x80E9000F and aborts the launch. Composes with the no-TF npdrm debug-RIF emulation.
+    // Gate at 0x80E375 (shifted 0x10 from 14.00); landing 0x80E47C verified byte-identical.
+    {0x80E375, "\xe9\x02\x01\x00\x00\x90", 6},
+
     {0x1841630, "\x31\xc0\xc3", 3}, // VR
     {0x1845B60, "\x31\xc0\xc3", 3}, // VR2 Update bypass
     {0x6995BA, "\x66\x90", 2}, // force getSceSysDirPath to take isDebuggerOrAppHomeLaunchedApp=1 path, by ArkSama
