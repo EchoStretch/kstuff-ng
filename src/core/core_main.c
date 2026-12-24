@@ -1871,6 +1871,17 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
             size = 0x4000;
         kmemzero((void*)(shadow_kernel + offset), size);
     }
+#if KSTUFF_FSELF_P3
+    // Allocated here because the pool is frozen by the time the P3 lock is published.
+    uint64_t pin_tables[2];
+    pin_tables[0] = (uint64_t)kmalloc(SHARED_FSELF_P3_PIN_BITMAP_SIZE + 0x2000);
+    pin_tables[1] = align_up(pin_tables[0] + SHARED_FSELF_P3_PIN_BITMAP_SIZE, 0x1000);
+    for(size_t offset = 0; offset < SHARED_FSELF_P3_PIN_BITMAP_SIZE; offset += 0x4000)
+        kmemzero((void*)(pin_tables[0] + offset), 0x4000);
+    if(copyin(shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fself_p3.pin_bitmap),
+              pin_tables, sizeof(pin_tables)) != sizeof(pin_tables))
+        die();
+#endif
     uint64_t shadow_slot = (uint64_t)
         &((struct shared_area_layout*)shared_area_kernel)->fpkg_resume_shadow_kernel;
     if(copyin(shadow_slot, &shadow_kernel, sizeof(shadow_kernel)) != sizeof(shadow_kernel))
@@ -2009,6 +2020,26 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     kmemcpy((char*)(IDT+16*2), (char*)&iret, 2);
     kmemcpy((char*)(IDT+16*2+6), (char*)&iret+2, 6);
 
+    // Install the per-CPU IST stack pointers BEFORE repointing the global IDT
+    // gates. The IDT is global, so a gate flip takes effect on every CPU at
+    // once, but each CPU's IST stacks are written one at a time; flipping the
+    // gates first opens a window where a #GP on another CPU vectors into KELF
+    // while that CPU's TSS IST3 still holds r0gdb's gadget stack -> KELF runs
+    // on the wrong stack -> panic (hit intermittently on a busy/HEN console).
+    // Loading the KELF stacks early is inert: stock #GP does not use IST3 (an
+    // earlier r0gdb_setup already repointed TSS IST3 and the system kept
+    // running), and #DB/#BP cannot fire in-kernel during this window. Once
+    // every CPU's IST is set, the gate flip has no stale-stack window.
+    for(int cpu = 0; cpu < NCPUS; cpu++)
+    {
+        uint64_t entry = kelf_entries[cpu];
+        kmemcpy((char*)TSS(cpu)+28+INT13_IST_INDEX*8, (char*)entry+8, 8);
+        kmemcpy((char*)TSS(cpu)+28+INT1_IST_INDEX*8, (char*)entry+24, 8);
+#ifdef USE_INT3_SYSCALL_HOOK
+        kmemcpy((char*)TSS(cpu)+28+INT3_IST_INDEX*8, (char*)entry+40, 8);
+#endif
+    }
+
     uint64_t entry0 = kelf_entries[0];
     kmemcpy((char*)IDT+16*13, (char*)entry0, 2);
     kmemcpy((char*)IDT+16*13+6, (char*)entry0+2, 6);
@@ -2022,16 +2053,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     kmemcpy((char*)IDT+16*3+6, (char*)entry0+34, 6);
     kmemcpy((char*)IDT+16*3+4, &(uint8_t){INT3_IST_INDEX}, 1);
 #endif
-
-    for(int cpu = 0; cpu < NCPUS; cpu++)
-    {
-        uint64_t entry = kelf_entries[cpu];
-        kmemcpy((char*)TSS(cpu)+28+INT13_IST_INDEX*8, (char*)entry+8, 8);
-        kmemcpy((char*)TSS(cpu)+28+INT1_IST_INDEX*8, (char*)entry+24, 8);
-#ifdef USE_INT3_SYSCALL_HOOK
-        kmemcpy((char*)TSS(cpu)+28+INT3_IST_INDEX*8, (char*)entry+40, 8);
-#endif
-    }
 
     klog_printf("kstuff-ng: DIAG H9 IDT/TSS hooks installed (int1/int13%s)\n",
 #ifdef USE_INT3_SYSCALL_HOOK
