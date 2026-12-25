@@ -26,6 +26,7 @@
 #include "../../include/fpkg-firmware-profile.h"
 
 #define SYSTEM_STATE_FLAG_NAME  "SceSystemStateMgrInfo"
+#define SYSTEM_STATUS_FLAG_NAME "SceSystemStateMgrStatus"
 #define EVENT_FLAG_WAITMODE_OR  2U
 #define EVENT_FLAG_ALL_BITS     UINT64_MAX
 #define POWER_POLL_INTERVAL_US  100000U
@@ -42,10 +43,21 @@ enum {
     /* MAIN_ON_STANDBY runs the main SoC and real A53 (for example during
      * BG_DAILY_CHECK Connected Standby wakes) and calls forceResumeAllApps().
      * SUSPEND_ON_GOING (300) still closes FPKG readiness before S3. */
+    SYSTEM_STATE_INVALID = 0U,
+    SYSTEM_STATE_INITIALIZING = 10U,
     SYSTEM_STATE_SHUTDOWN_ON_GOING = 100U,
+    SYSTEM_STATE_POWER_SAVING = 200U,
+    SYSTEM_STATE_SUSPEND_ON_GOING = 300U,
     SYSTEM_STATE_MAIN_ON_STANDBY = 500U,
     SYSTEM_STATE_WORKING = 1000U,
 };
+
+/* Power request bits in SceSystemStateMgrStatus. The status flag can report a
+ * turn-off, reboot or standby request before the state value changes. */
+#define SYSTEM_STATUS_TURN_OFF_REQUEST 0x100ULL
+#define SYSTEM_STATUS_REBOOT_REQUEST 0x200ULL
+#define SYSTEM_STATUS_ENTER_STANDBY_REQUEST 0x400ULL
+#define SYSTEM_STATUS_SHELLUI_SHUTDOWN_IN_PROGRESS 0x200000ULL
 
 typedef intptr_t kernel_event_flag_t;
 
@@ -100,6 +112,7 @@ enum fpkg_patch_reuse {
 
 struct power_monitor_state {
     kernel_event_flag_t event_flag;
+    kernel_event_flag_t status_flag;
     int validation_required;
     int gate_closed;
     int resume_requested;
@@ -112,10 +125,13 @@ struct power_monitor_state {
     enum fpkg_patch_reuse patch_reuse;
     int security_flag_restore_pending;
     unsigned deferred_resume_polls;
+    int awake_seen;
+    int shutdown_from_state100;
 };
 
 static struct power_monitor_state g_power_monitor = {
     .event_flag = -1,
+    .status_flag = -1,
 };
 
 static int fpkg_manager_suspend(void);
@@ -725,6 +741,28 @@ static int system_state_allows_fpkg(unsigned state)
            state == SYSTEM_STATE_MAIN_ON_STANDBY;
 }
 
+static int system_status_requests_standby(uint64_t status)
+{
+    return (status & SYSTEM_STATUS_ENTER_STANDBY_REQUEST) != 0 &&
+           (status & (SYSTEM_STATUS_TURN_OFF_REQUEST |
+                      SYSTEM_STATUS_REBOOT_REQUEST)) == 0;
+}
+
+/* Full power-off and reboot both end the session. Rest mode is requested with
+ * ENTER_STANDBY_REQUEST; ShellUI reports shutdown in progress for both rest
+ * and power-off, so that bit alone is not enough while a standby request or
+ * the MAIN_ON_STANDBY state identifies rest. */
+static int system_status_requests_full_shutdown(unsigned state, uint64_t status)
+{
+    if(state == SYSTEM_STATE_SHUTDOWN_ON_GOING)
+        return 1;
+    if(status & (SYSTEM_STATUS_TURN_OFF_REQUEST | SYSTEM_STATUS_REBOOT_REQUEST))
+        return 1;
+    return (status & SYSTEM_STATUS_SHELLUI_SHUTDOWN_IN_PROGRESS) != 0 &&
+           state != SYSTEM_STATE_MAIN_ON_STANDBY &&
+           !system_status_requests_standby(status);
+}
+
 /* Zero means ready was published.  A positive result means installation
  * completed but the system left WORKING before readiness could be enabled;
  * the monitor should wait for the next stable WORKING state. */
@@ -830,11 +868,12 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
     return result;
 }
 
-static int open_system_state_flag(kernel_event_flag_t *event_flag,
-                                  uint64_t *pattern)
+static int open_named_state_flag(const char *name,
+                                 kernel_event_flag_t *event_flag,
+                                 uint64_t *pattern)
 {
     *event_flag = -1;
-    if(sceKernelOpenEventFlag(event_flag, SYSTEM_STATE_FLAG_NAME) < 0)
+    if(sceKernelOpenEventFlag(event_flag, name) < 0)
         return -1;
     if(sceKernelPollEventFlag(*event_flag, EVENT_FLAG_ALL_BITS,
                               EVENT_FLAG_WAITMODE_OR, pattern) < 0)
@@ -844,6 +883,18 @@ static int open_system_state_flag(kernel_event_flag_t *event_flag,
         return -1;
     }
     return 0;
+}
+
+static int open_system_state_flag(kernel_event_flag_t *event_flag,
+                                  uint64_t *pattern)
+{
+    return open_named_state_flag(SYSTEM_STATE_FLAG_NAME, event_flag, pattern);
+}
+
+static int open_system_status_flag(kernel_event_flag_t *event_flag,
+                                   uint64_t *pattern)
+{
+    return open_named_state_flag(SYSTEM_STATUS_FLAG_NAME, event_flag, pattern);
 }
 
 static void power_monitor_fail_closed(struct power_monitor_state *monitor,
@@ -863,6 +914,25 @@ static void power_monitor_fail_closed(struct power_monitor_state *monitor,
     }
 }
 
+static int system_snapshot_allows_fpkg(struct power_monitor_state *monitor)
+{
+    uint64_t pattern = 0;
+    uint64_t status = 0;
+    if(monitor->event_flag < 0 ||
+       sceKernelPollEventFlag(monitor->event_flag, EVENT_FLAG_ALL_BITS,
+                              EVENT_FLAG_WAITMODE_OR, &pattern) < 0)
+        return 0;
+    unsigned state = system_state(pattern);
+    if(!system_state_allows_fpkg(state))
+        return 0;
+    if(monitor->status_flag >= 0 &&
+       sceKernelPollEventFlag(monitor->status_flag, EVENT_FLAG_ALL_BITS,
+                              EVENT_FLAG_WAITMODE_OR, &status) == 0 &&
+       system_status_requests_full_shutdown(state, status))
+        return 0;
+    return 1;
+}
+
 static void complete_resume_gate_request(struct power_monitor_state *monitor,
                                           int ready)
 {
@@ -870,11 +940,7 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
         return;
     if(ready && monitor->resume_requested != FPKG_SUSPEND_PREPARE)
     {
-        uint64_t pattern = 0;
-        if(monitor->event_flag < 0 ||
-           sceKernelPollEventFlag(monitor->event_flag, EVENT_FLAG_ALL_BITS,
-                                   EVENT_FLAG_WAITMODE_OR, &pattern) < 0 ||
-           !system_state_allows_fpkg(system_state(pattern)))
+        if(!system_snapshot_allows_fpkg(monitor))
         {
             ready = 0;
             monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
@@ -1024,6 +1090,14 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     }
     if(request == FPKG_RESUME_REQUEST && !working)
     {
+        /* Before the first awake observation the payload is still starting
+         * with the OS. Wait for WORKING/MAIN_ON_STANDBY instead of denying a
+         * boot-time request with EIO. */
+        if(!monitor->awake_seen)
+        {
+            monitor->deferred_resume_polls = 0;
+            return;
+        }
         /* Give OnResume a bounded grace window to publish WORKING or
          * MAIN_ON_STANDBY. If the system stays in a non-awake state, deny the
          * request explicitly so IDLE is restored instead of stranding
@@ -1163,10 +1237,12 @@ static void *power_monitor_main(void *arg)
 {
     struct power_monitor_state *monitor = arg;
     unsigned previous_state = ~0U;
+    uint64_t previous_status = ~0ULL;
 
     for(;;)
     {
         uint64_t pattern = 0;
+        uint64_t status = 0;
 
         if(monitor->event_flag < 0)
         {
@@ -1201,29 +1277,69 @@ static void *power_monitor_main(void *arg)
             continue;
         }
 
+        /* SceSystemStateMgrStatus reports power requests before the state value
+         * always changes. Poll it best-effort; if it is unavailable the
+         * monitor still works from SceSystemStateMgrInfo alone. */
+        if(monitor->status_flag < 0)
+        {
+            if(open_system_status_flag(&monitor->status_flag, &status) != 0)
+                monitor->status_flag = -1;
+        }
+        else if(sceKernelPollEventFlag(monitor->status_flag,
+                                       EVENT_FLAG_ALL_BITS,
+                                       EVENT_FLAG_WAITMODE_OR, &status) < 0)
+        {
+            sceKernelCloseEventFlag(monitor->status_flag);
+            monitor->status_flag = -1;
+            status = 0;
+        }
+
         unsigned state = system_state(pattern);
-        int working = system_state_allows_fpkg(state);
+        int standby_request = system_status_requests_standby(status);
+        int full_shutdown = system_status_requests_full_shutdown(state, status);
+        int working = system_state_allows_fpkg(state) && !full_shutdown;
         int was_shutting_down = fpkg_manager_shutting_down();
+        if(state == SYSTEM_STATE_SHUTDOWN_ON_GOING)
+            monitor->shutdown_from_state100 = 1;
+        else if(state == SYSTEM_STATE_WORKING && !standby_request)
+            monitor->shutdown_from_state100 = 0;
         /* A later OFF/unknown state must not release shutdown quiescence.
-         * Resume only after the OS explicitly reports WORKING again. */
-        int shutting_down = state == SYSTEM_STATE_SHUTDOWN_ON_GOING ||
-                            (was_shutting_down && state != SYSTEM_STATE_WORKING);
+         * Resume only after the OS explicitly reports WORKING again, or when
+         * an explicit rest-mode standby request/state identifies rest. */
+        int shutting_down = full_shutdown ||
+                            (was_shutting_down &&
+                             (monitor->shutdown_from_state100 ||
+                              (state != SYSTEM_STATE_WORKING &&
+                               state != SYSTEM_STATE_MAIN_ON_STANDBY &&
+                               !standby_request)));
+        if(working || state == SYSTEM_STATE_MAIN_ON_STANDBY)
+            monitor->awake_seen = 1;
         /* Publish before logging or any further work. */
         __atomic_store_n(&g_shutdown_in_progress, shutting_down, __ATOMIC_RELEASE);
-        if(state != previous_state)
+        if(state != previous_state || status != previous_status)
         {
-            klog_printf("kstuff-ng: fpkg-resume: manager: state=%u pattern=0x%llx\n",
-                       state, (unsigned long long)pattern);
+            klog_printf("kstuff-ng: fpkg-resume: manager: state=%u status=0x%llx pattern=0x%llx\n",
+                       state, (unsigned long long)status,
+                       (unsigned long long)pattern);
             previous_state = state;
+            previous_status = status;
         }
         if(shutting_down)
         {
             if(!was_shutting_down)
+            {
                 klog_printf("kstuff-ng: lifecycle: SHUTDOWN_ON_GOING; "
-                            "quiescing FPKG/A53 and ShellUI patch work\n");
+                            "closing FPKG readiness and A53 transport\n");
+                /* Close FPKG readiness and release the persistent A53
+                 * transport once, while the OS is still running. This is the
+                 * cleanup the pre-1.05 monitor performed on every non-working
+                 * state. Then stay parked: no A53 transaction, mount work or
+                 * security-flag change is started during power-off. */
+                power_monitor_fail_closed(monitor, 0);
+            }
             /* Full shutdown is not rest. Leave resident hooks mapped.
-             * Only reject outstanding gate requests, with no A53 or mount
-             * work, so ShellCore never waits 60 s for a doomed resume. */
+             * Only reject outstanding gate requests so ShellCore never waits
+             * 60 s for a doomed resume. */
             reject_power_gate_for_shutdown(monitor);
             usleep(POWER_POLL_INTERVAL_US);
             continue;
@@ -1239,19 +1355,25 @@ static void *power_monitor_main(void *arg)
         poll_power_gate_request(monitor, working, state);
         if(!working)
         {
-            power_monitor_fail_closed(monitor, 1);
+            if(state == SYSTEM_STATE_INITIALIZING ||
+               state == SYSTEM_STATE_INVALID)
+            {
+                /* Boot is still initializing. Keep readiness closed without
+                 * expecting a resume request, then install once WORKING is
+                 * reached. This also avoids blocking an early autoloader. */
+                power_monitor_fail_closed(monitor, 0);
+            }
+            else
+                power_monitor_fail_closed(monitor, 1);
         }
         else if(!monitor->security_flag_restore_pending &&
                 monitor->validation_required && !monitor->await_resume_request)
         {
-            /* Recheck WORKING immediately before touching the A53 transport.
-             * The request is already serialized after OnResume. */
-            int rc = sceKernelPollEventFlag(monitor->event_flag,
-                                            EVENT_FLAG_ALL_BITS,
-                                            EVENT_FLAG_WAITMODE_OR, &pattern);
-            if(rc != 0)
+            /* Recheck the live state and status immediately before touching
+             * the A53 transport. The request is serialized after OnResume. */
+            if(!system_snapshot_allows_fpkg(monitor))
                 power_monitor_fail_closed(monitor, 0);
-            else if(system_state_allows_fpkg(system_state(pattern)))
+            else
             {
                 int result = fpkg_manager_resume(monitor);
                 int worker_restore_failed = 0;
@@ -1333,19 +1455,29 @@ int fpkg_manager_prepare_resume_gate(void)
     if(g_resume_gate >= 0)
         return 0;
     /* Check before installing any kernel/ShellCore hooks. If the payload
-     * loader starts us during full power-off, never initialize a resident. */
+     * loader starts us during full power-off or reboot, never initialize a
+     * resident. Both the state value and the power request bits are checked. */
     kernel_event_flag_t initial_state_flag = -1;
+    kernel_event_flag_t initial_status_flag = -1;
     uint64_t initial_pattern = 0;
-    if(open_system_state_flag(&initial_state_flag, &initial_pattern) == 0)
-    {
+    uint64_t initial_status = 0;
+    int have_initial_state =
+        open_system_state_flag(&initial_state_flag, &initial_pattern) == 0;
+    int have_initial_status =
+        open_system_status_flag(&initial_status_flag, &initial_status) == 0;
+    if(have_initial_state)
         sceKernelCloseEventFlag(initial_state_flag);
-        if(system_state(initial_pattern) == SYSTEM_STATE_SHUTDOWN_ON_GOING)
-        {
-            __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
-            klog_printf("kstuff-ng: lifecycle: refusing initial install "
-                        "during SHUTDOWN_ON_GOING\n");
-            return -1;
-        }
+    if(have_initial_status)
+        sceKernelCloseEventFlag(initial_status_flag);
+    unsigned initial_state = have_initial_state
+        ? system_state(initial_pattern) : SYSTEM_STATE_INVALID;
+    if(system_status_requests_full_shutdown(initial_state, initial_status))
+    {
+        __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
+        klog_printf("kstuff-ng: lifecycle: refusing initial install "
+                    "during shutdown/reboot state=%u status=0x%llx\n",
+                    initial_state, (unsigned long long)initial_status);
+        return -1;
     }
     if(resolve_fpkg_kekcall_target())
         return -1;
@@ -1390,32 +1522,59 @@ int fpkg_manager_start_power_monitor(void)
     g_power_monitor.patch_reuse = FPKG_PATCH_REUSE_NONE;
     g_power_monitor.security_flag_restore_pending = 0;
     g_power_monitor.deferred_resume_polls = 0;
-    if(open_system_state_flag(&g_power_monitor.event_flag, &pattern))
+    g_power_monitor.awake_seen = 0;
+    g_power_monitor.shutdown_from_state100 = 0;
+    uint64_t status = 0;
+    int have_state =
+        open_system_state_flag(&g_power_monitor.event_flag, &pattern) == 0;
+    int have_status =
+        open_system_status_flag(&g_power_monitor.status_flag, &status) == 0;
+    if(!have_status)
+        g_power_monitor.status_flag = -1;
+    unsigned initial_state = have_state
+        ? system_state(pattern) : SYSTEM_STATE_INVALID;
+    /* core_main may have completed just as full shutdown began. Use both the
+     * state value and the power request bits; do not run A53 transport cleanup
+     * in this power-off window. */
+    if(system_status_requests_full_shutdown(initial_state, status))
+    {
+        g_power_monitor.shutdown_from_state100 =
+            initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING;
+        __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
+        klog_printf("kstuff-ng: lifecycle: monitor observed initial "
+                    "shutdown state=%u status=0x%llx; A53 work quiesced\n",
+                    initial_state, (unsigned long long)status);
+    }
+    else if(!have_state)
     {
         power_monitor_fail_closed(&g_power_monitor, 0);
     }
-    else
+    else if(!system_state_allows_fpkg(initial_state))
     {
-        unsigned initial_state = system_state(pattern);
-        /* core_main may have completed just as full shutdown began.
-         * Do not run A53 transport cleanup in this power-off window. */
-        if(initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING)
-        {
-            __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
-            klog_printf("kstuff-ng: lifecycle: monitor observed initial "
-                        "SHUTDOWN_ON_GOING; A53 work quiesced\n");
-        }
-        else if(!system_state_allows_fpkg(initial_state))
+        /* INITIALIZING at boot must not wait for a resume request: keep
+         * readiness closed and install the patch once WORKING is reached. */
+        if(initial_state == SYSTEM_STATE_INITIALIZING ||
+           initial_state == SYSTEM_STATE_INVALID)
+            power_monitor_fail_closed(&g_power_monitor, 0);
+        else
             power_monitor_fail_closed(&g_power_monitor, 1);
     }
     /* Core readiness starts closed. Never issue a late kernel control write
-     * after the initial state sample has already identified full shutdown. */
-    if(!fpkg_manager_shutting_down() && publish_ready(0))
+     * after the initial state sample has already identified full shutdown or
+     * while the OS is still initializing. */
+    if(!fpkg_manager_shutting_down() &&
+       initial_state != SYSTEM_STATE_INITIALIZING &&
+       initial_state != SYSTEM_STATE_INVALID && publish_ready(0))
     {
         if(g_power_monitor.event_flag >= 0)
         {
             sceKernelCloseEventFlag(g_power_monitor.event_flag);
             g_power_monitor.event_flag = -1;
+        }
+        if(g_power_monitor.status_flag >= 0)
+        {
+            sceKernelCloseEventFlag(g_power_monitor.status_flag);
+            g_power_monitor.status_flag = -1;
         }
         notify("FPKG readiness could not be closed. FPKG is disabled.");
         return -1;
@@ -1427,6 +1586,11 @@ int fpkg_manager_start_power_monitor(void)
         {
             sceKernelCloseEventFlag(g_power_monitor.event_flag);
             g_power_monitor.event_flag = -1;
+        }
+        if(g_power_monitor.status_flag >= 0)
+        {
+            sceKernelCloseEventFlag(g_power_monitor.status_flag);
+            g_power_monitor.status_flag = -1;
         }
         if(!fpkg_manager_shutting_down())
             power_monitor_fail_closed(&g_power_monitor, 0);
