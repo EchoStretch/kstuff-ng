@@ -753,6 +753,7 @@ struct shellcore_patch
 #include "shellcore_patches/14_22.h"
 #include "shellcore_patches/14_23.h"
 #include "shellcore_patches/14_40.h"
+#include "shellcore_patches/14_42.h"
 
 extern char _start[];
 
@@ -1542,6 +1543,7 @@ enum kit_type kit = get_kit_type();
 	FW(1422);
 	FW(1423);
 	FW(1440);
+	FW(1442);
 
     default:
         *n_patches = 1;

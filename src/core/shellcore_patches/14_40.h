@@ -19,11 +19,13 @@ static struct shellcore_patch shellcore_patches_1440_retail[] = {
 
     {0x81f6e0, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
 
-    // NOTE: the SetEndTime expiry bypass (gate 0x80E405) is intentionally NOT
-    // applied on 14.40. The offset is correct (unique cmp[rsi+0x7e]==0; je gate),
-    // but blanket-forcing the no-expiry branch breaks 14.40's normal launch/mount
-    // flow (ShadowMount hangs, games show "view product"). It is safe on 14.00
-    // but not here; reintroduce only with a 14.40-specific, launch-safe approach.
+    // SetEndTime expiry bypass (launch-safe). NOP the single `jb` that returns
+    // 0x80E9000F (expired), right after `mov eax,0x80E9000F`, so expired content
+    // (an expired PS Plus entitlement shadowing an fPKG RIF) falls through into
+    // the normal success path with endTime tracking intact. Non-expired launches
+    // stay byte-identical (verified vs the 14.40 SceShellCore dump) — the surgical
+    // single-`jb` NOP, not the old blanket je->jmp that broke ShadowMount.
+    {0x80E44A, "\x90\x90\x90\x90\x90\x90", 6},
 
     {0x18416a0, "\x31\xc0\xc3", 3}, // VR
     {0x1845bd0, "\x31\xc0\xc3", 3}, // VR2 Update bypass
