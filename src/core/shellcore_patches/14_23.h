@@ -19,12 +19,13 @@ static struct shellcore_patch shellcore_patches_1423_retail[] = {
 
     {0x81F650, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
 
-    // SetEndTime: force the no-expiry branch (jz 0x80E47C -> jmp 0x80E47C).
-    // A genuine time-limited RIF (e.g. an expired PS Plus entitlement) verifies natively and
-    // shadows an fPKG's fake RIF; without this its past endTimestamp makes SetEndTime return
-    // 0x80E9000F and aborts the launch. Composes with the no-TF npdrm debug-RIF emulation.
-    // Gate at 0x80E375 (shifted 0x10 from 14.00); landing 0x80E47C verified byte-identical.
-    {0x80E375, "\xe9\x02\x01\x00\x00\x90", 6},
+    // SetEndTime expiry bypass (launch-safe). NOP the single `jb` that returns
+    // 0x80E9000F (expired), right after `mov eax,0x80E9000F`, so expired content
+    // (an expired PS Plus entitlement shadowing an fPKG RIF) falls through into
+    // the normal success path (mov eax,ebx) with endTime tracking intact.
+    // Non-expired launches stay byte-identical, unlike the old blanket je->jmp
+    // force which broke ShadowMount / normal launches on later firmwares.
+    {0x80E3BA, "\x90\x90\x90\x90\x90\x90", 6},
 
     {0x1841630, "\x31\xc0\xc3", 3}, // VR
     {0x1845B60, "\x31\xc0\xc3", 3}, // VR2 Update bypass
