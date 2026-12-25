@@ -1,5 +1,11 @@
 # PS5 13.60 full-shutdown guard — 2026-12-20
 
+## Field report — 2026-12-25
+
+The user reports that the issue recurred after the earlier positive test. During full shutdown the console appeared to turn back on for about two seconds and then turn off again. The paired DualSense could not start it. After pressing the console power button, startup appeared to stop briefly before the console booted normally. No on-screen error was reported.
+
+The user first noticed the issue after updating to kstuff-ng v1.05. The exact ELF used for this recurrence, the physical indicator sequence and system logs have not been verified. The cause remains unconfirmed. Host tests and SDK compilation do not validate physical power transitions.
+
 ## Problem
 
 After upgrading to kstuff-ng v1.05, a firmware-13.60 user reported that the
