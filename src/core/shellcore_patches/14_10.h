@@ -20,6 +20,15 @@ static struct shellcore_patch shellcore_patches_1410_retail[] = {
 
     {0x81F660, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
 
+    // SetEndTime expiry bypass (launch-safe). NOP the single `jb` that returns
+    // 0x80E9000F (expired), right after `mov eax,0x80E9000F`, so expired content
+    // (an expired PS Plus entitlement shadowing an fPKG RIF) falls through into
+    // the normal success path (mov eax,ebx) with endTime tracking intact.
+    // Non-expired launches stay byte-identical, unlike the old blanket je->jmp
+    // force which broke ShadowMount / normal launches on later firmwares.
+    // Site shared with 14.00 (same SceShellCore layout here).
+    {0x80E3CA, "\x90\x90\x90\x90\x90\x90", 6},
+
     {0x18403B0, "\x31\xc0\xc3", 3}, // VR
     {0x18448E0, "\x31\xc0\xc3", 3}, // VR2 Update bypass
     {0x6995BA, "\x66\x90", 2}, // force getSceSysDirPath to take isDebuggerOrAppHomeLaunchedApp=1 path, by ArkSama
