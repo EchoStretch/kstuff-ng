@@ -1775,18 +1775,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
     klog_printf("kstuff-ng: kekcall ok\n");
 
-#ifdef KSTUFF_BISECT_VARIANT_A
-    /* --- ASYNC-BISECT VARIANT A: skip all copyouts/IDT/fwver. --- */
-    for(int hb = 0; hb < 30; hb++)
-    {
-        klog_printf("kstuff-ng: DIAG EARLYRET heartbeat t=%dms\n", hb*100);
-        usleep(100000);                 /* 30 * 100ms = 3s window, no kernel-exec in between */
-    }
-    klog_printf("kstuff-ng: DIAG EARLYRET survived 3s; aborting (nothing else installed)\n");
-    return 1;                           /* abort cleanly: no further kstuff install */
-    /* --- end Variant A --- */
-#endif
-
     size_t n_shellcore_patches;
     const struct shellcore_patch* shellcore_patches = get_shellcore_patches(&n_shellcore_patches);
     klog_printf("kstuff-ng: DIAG shellcore_patches n=%zu ptr=%p\n", n_shellcore_patches, (void*)shellcore_patches);
@@ -1827,25 +1815,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     uint64_t fwver = r0gdb_get_fw_version() >> 16;
     klog_printf("kstuff-ng: DIAG fwver got\n"); diag_settle(120000);
 
-#ifdef KSTUFF_BISECT_VARIANT_B
-    /* --- VARIANT B: full copyout sequence ran (arms the bug); now RESET the pipe
-     * to the empty state copyin uses (cnt=0), clearing the dangling kernel buffer
-     * ptr that a later callout dereferences. If we survive the heartbeat -> fix. --- */
-    {
-        extern uint64_t rpipe;
-        extern int kwrite20(uint64_t, uint64_t, uint64_t, uint32_t);
-        kwrite20(rpipe, 0, 0x4000000000000000, 0);   /* cnt=0, empty */
-        klog_printf("kstuff-ng: DIAG VARB pipe reset done; heartbeat\n");
-        diag_settle(120000);
-        for(int hb = 0; hb < 30; hb++)
-        {
-            klog_printf("kstuff-ng: DIAG VARB heartbeat t=%dms\n", hb*100);
-            usleep(100000);
-        }
-        klog_printf("kstuff-ng: DIAG VARB survived 3s after pipe reset -> FIX CONFIRMED\n");
-        return 1;
-    }
-#endif
     klog_printf("kstuff-ng: DIAG fwver=0x%lx; entering CFI/int3-hook setup\n", (unsigned long)fwver);
     klog_printf("kstuff-ng: DIAG H1 past-fwver (pipe fix held)\n"); diag_settle(120000);
 
@@ -2127,8 +2096,6 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         klog_printf("kstuff-ng: DIAG H9b user int3 came back, SIGTRAP seen=%d\n", kelf_test_traps); diag_settle(120000);
     }
 #endif
-
-    //kmemzero((char*)(IDT+16*1), 16);
 
 #ifdef USE_INT3_SYSCALL_HOOK
 #if KSTUFF_KELF_NO_TF
