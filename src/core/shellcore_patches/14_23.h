@@ -19,6 +19,14 @@ static struct shellcore_patch shellcore_patches_1423_retail[] = {
 
     {0x81F650, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
 
+    // SetEndTime expiry bypass (launch-safe). NOP the single `jb` that returns
+    // 0x80E9000F (expired), right after `mov eax,0x80E9000F`, so expired content
+    // (an expired PS Plus entitlement shadowing an fPKG RIF) falls through into
+    // the normal success path (mov eax,ebx) with endTime tracking intact.
+    // Non-expired launches stay byte-identical, unlike the old blanket je->jmp
+    // force which broke ShadowMount / normal launches on later firmwares.
+    {0x80E3BA, "\x90\x90\x90\x90\x90\x90", 6},
+
     {0x1841630, "\x31\xc0\xc3", 3}, // VR
     {0x1845B60, "\x31\xc0\xc3", 3}, // VR2 Update bypass
     {0x6995BA, "\x66\x90", 2}, // force getSceSysDirPath to take isDebuggerOrAppHomeLaunchedApp=1 path, by ArkSama
@@ -42,6 +50,12 @@ static struct shellcore_patch shellcore_patches_1423_retail[] = {
     {0x7D3378, "\xeb", 1}, // PS4 PKG Installer Patch 4
     {0x7D70E2, "\xeb", 1}, // PS5 PKG Installer Patch 4
     {0x7DB6F0, "\x48\x31\xc0\xc3", 4}, // PKG Installer
+
+    // Launch gate: ignore trophy recovery/install failures (e.g. invalid or
+    // encrypted TRP/UCP in a dumped FPKG). Otherwise ShellCore's trophyCheck()
+    // aborts PrepareProcessLaunchPkg with 0x80a4000c (HDD_DATA_CORRUPTED).
+    {0x7F9F1C, "\x31\xc0\x90\x90\x90\x90", 6}, // js -> xor eax,eax; nop4 (trophyCheck failure)
+    {0x820F4B, "\x90\x90", 2}, // js -> nop2 (trophyInstall failure)
 };
 
 static struct shellcore_patch shellcore_patches_1423_testkit[] = {

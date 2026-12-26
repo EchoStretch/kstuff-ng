@@ -36,3 +36,31 @@
 #if FPKG_ENABLE_FW_14_PLUS
     FPKG_MSGBUF_ENTRY(0x14100000U, FPKG_TARGET_RETAIL, 0x88011860ULL, 0x123608ULL, 0x11f258ULL, 0x1115f4ULL, 0x111768ULL, 0x110e20ULL, 0x10f740ULL)
 #endif
+#if FPKG_ENABLE_FW_14_PLUS
+    /* 14.20: measured on hardware — the live A53 dispatch table returned
+     * handler 0x111698 for GET_BACKTRACE (type 0x01050030), matching the
+     * 14.23 placement, so the stub and handler VAs reuse the 14.23 row.
+     * Worker, dispatch and response VAs are shared with 14.10/14.23. */
+    FPKG_MSGBUF_ENTRY(0x14200000U, FPKG_TARGET_RETAIL, 0x88011904ULL, 0x123608ULL, 0x11f258ULL, 0x111698ULL, 0x11180cULL, 0x110ec4ULL, 0x10f740ULL)
+#endif
+#if FPKG_ENABLE_FW_14_PLUS
+    /* 14.22: between 14.20 and 14.23, uses the same 14.23 MSGBUF handler
+     * placement and alias-L2 bootstrap as 14.20; the live A53 dispatch table
+     * is verified before any write. */
+    FPKG_MSGBUF_ENTRY(0x14220000U, FPKG_TARGET_RETAIL, 0x88011904ULL, 0x123608ULL, 0x11f258ULL, 0x111698ULL, 0x11180cULL, 0x110ec4ULL, 0x10f740ULL)
+#endif
+#if FPKG_ENABLE_FW_14_PLUS
+    FPKG_MSGBUF_ENTRY(0x14230000U, FPKG_TARGET_RETAIL, 0x88011904ULL, 0x123608ULL, 0x11f258ULL, 0x111698ULL, 0x11180cULL, 0x110ec4ULL, 0x10f740ULL)
+#endif
+#if FPKG_ENABLE_FW_14_PLUS
+    /* 14.40: live A53 dump (a53_1440.elf) confirms the MP4 EL3-loader is
+     * byte-identical in layout to 14.23 — handler 0x111698, msgbuf 0x11180c,
+     * read-memory 0x110ec4, response 0x10f740, dispatch entry 0x11f258 (its
+     * handler qword reads 0x111698), worker staging 0x123608. Same alias-L2
+     * bootstrap as 14.23. */
+    FPKG_MSGBUF_ENTRY(0x14400000U, FPKG_TARGET_RETAIL, 0x88011904ULL, 0x123608ULL, 0x11f258ULL, 0x111698ULL, 0x11180cULL, 0x110ec4ULL, 0x10f740ULL)
+#endif
+#if FPKG_ENABLE_FW_14_PLUS
+    /* 14.42: live A53 dump confirms the 14.40 handlers and dispatch entry. */
+    FPKG_MSGBUF_ENTRY(0x14420000U, FPKG_TARGET_RETAIL, 0x88011904ULL, 0x123608ULL, 0x11f258ULL, 0x111698ULL, 0x11180cULL, 0x110ec4ULL, 0x10f740ULL)
+#endif

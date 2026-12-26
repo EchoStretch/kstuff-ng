@@ -10,10 +10,48 @@ CFLAGS += -Wall -Werror -Os -g0
 # consumers. Without this, editing e.g. src/fpkg/fpkg_profiles.inc silently
 # leaves a stale object linked into kstuff.elf.
 CFLAGS += -MMD -MP
-FPKG_FW_14_PLUS ?= 0
+FPKG_FW_14_PLUS ?= 1
 FPKG_RESUME_TIMEOUT_US ?= 60000000
 KSTUFF_OBS ?= 0
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US)
+KSTUFF_RIK_PROBE ?= 0
+# 14.xx: build the KELF trap path without ring-0 single-step (the hypervisor never returns a kernel #DB)
+KSTUFF_KELF_NO_TF ?= 1
+KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
+# Pause after each load marker so klog survives a panic; costs ~7 s per load
+KSTUFF_DIAG_SLOW ?= $(KSTUFF_RIK_PROBE)
+# 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
+KSTUFF_FPKG_P2 ?= 1
+ifneq ($(KSTUFF_FPKG_P2),0)
+ifeq ($(KSTUFF_KELF_NO_TF),0)
+$(error KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF=1)
+endif
+endif
+# 14.xx no-TF only: FSELF authmgr emulation via "auth sm sx" owner poisoning (P3)
+KSTUFF_FSELF_P3 ?= 1
+ifneq ($(KSTUFF_FSELF_P3),0)
+ifeq ($(KSTUFF_KELF_NO_TF),0)
+$(error KSTUFF_FSELF_P3 requires KSTUFF_KELF_NO_TF=1)
+endif
+endif
+# Diagnostic P3 variant: FSELF loadSelfSegment/decryptSelfBlock/decryptMultipleSelfBlocks fail in place (no copy, no SAMU)
+KSTUFF_FSELF_P3_DENY ?= 0
+# 14.xx no-TF only: UELF writes P2/P3 event lines ("kstuff-k: ...") straight into the kernel msgbuf; on by default with P2 or P3
+ifneq ($(KSTUFF_FPKG_P2)$(KSTUFF_FSELF_P3),00)
+KSTUFF_KLOGK ?= 1
+else
+KSTUFF_KLOGK ?= 0
+endif
+ifneq ($(KSTUFF_KLOGK),0)
+ifeq ($(KSTUFF_KELF_NO_TF),0)
+$(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
+endif
+endif
+KSTUFF_FSELF_P3_NOXO ?= 1
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
+CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW)
+ifneq ($(KSTUFF_KELF_NO_TF),0)
+KELF_ASFLAGS := -DKELF_NO_TF
+endif
 
 ifneq ($(KSTUFF_OBS),0)
 ifneq ($(KSTUFF_OBS),1)
@@ -49,6 +87,8 @@ FPKG_MSGBUF_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_EMBED_OBJ := $(FPKG_BUILD)/fpkg_msgbuf_embed.o
 FPKG_WRITE_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_WRITE_OBJ := $(FPKG_BUILD)/fpkg_write_embed.o
+FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
+FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
 
 YASM   ?= yasm
 NASM   ?= nasm
@@ -59,7 +99,7 @@ HOSTSTRIP ?= strip
 HOSTOBJCOPY ?= objcopy
 
 FPKG_A53_CC := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
-FPKG_A53_LD := $(PS5_PAYLOAD_SDK)/bin/clang
+FPKG_A53_LD ?= $(PS5_PAYLOAD_SDK)/bin/clang -fuse-ld=lld -Wl,--image-base=0
 FPKG_A53_OBJCOPY := $(PS5_PAYLOAD_SDK)/bin/llvm-objcopy
 
 UELF_OPT   ?= -O3
@@ -72,8 +112,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
 
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -84,8 +124,8 @@ src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
-src/kelf.o: src/kelf.asm src/structs.inc
-	$(YASM) -f elf64 -g dwarf2 $< -o $@
+src/kelf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
+	$(YASM) -f elf64 -g dwarf2 $(KELF_ASFLAGS) $< -o $@
 
 src/kelf: src/kelf.o
 	$(HOSTCC) -nostdlib -shared $< -o $@
@@ -124,6 +164,15 @@ $(FPKG_BUILD)/fpkg_bootstrap_worker.bin: src/fpkg/fpkg_bootstrap_worker.S src/fp
 
 $(FPKG_WRITE_OBJ): src/fpkg/fpkg_write_embed.S $(FPKG_WRITE_IMAGES) $(BUILD_CONFIG) | $(FPKG_BUILD)
 	$(CC) $(CPPFLAGS) -DFPKG_BUILD_OUT=$(FPKG_BUILD) -c $< -o $@
+
+$(FPKG_ALIAS_OBJ): src/fpkg/fpkg_alias_embed.S $(FPKG_ALIAS_IMAGES) $(BUILD_CONFIG) | $(FPKG_BUILD)
+	$(CC) $(CPPFLAGS) -DFPKG_ALIAS_OUT=$(FPKG_BUILD) -c $< -o $@
+
+$(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_bootstrap_layout.h | $(FPKG_BUILD)
+	$(FPKG_A53_CC) --target=aarch64-none-elf -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_alias_worker.o
+	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_write_blob_start -Wl,-Ttext,0 -nostdlib -o $(FPKG_BUILD)/fpkg_alias_worker.elf $(FPKG_BUILD)/fpkg_alias_worker.o
+	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
+	@test $$(wc -c < $@) -eq 952
 
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules
@@ -225,7 +274,7 @@ src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
 	  $(UELF_OPT) $(UELF_ARCH) -g -Iinclude -iquote $(MODULE) -isystem $(BSD_HDRS) -isystem $(ISA_L)/include \
 	  -nostdinc -nostdlib -mgeneral-regs-only -fno-stack-protector -fPIE -fPIC \
 	  -shared -fvisibility=hidden -ffreestanding src/uelf/crt.o \
-	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) $(wildcard src/uelf/*.c) \
+	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) $(wildcard src/uelf/*.c) \
 	  $(BEARSSL_LIB) $(ISAL_LIB) \
 	  -o $@ -Wl,-z,max-page-size=4096
 
