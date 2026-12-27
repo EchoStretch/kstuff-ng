@@ -111,6 +111,21 @@ static void p3_relay(const char* fmt, ...)
         p3_queue_put(&s_p3_file, stamped, (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
 }
 
+/* Tee for the payload's klog_printf shim (fpkglog_printf): lets kstuff_p3.log
+ * capture every klog line the payload writes.  Called from diag_p3log.c. */
+void p3_file_sink(const char* s, size_t n)
+{
+    uint64_t ms = p3_now_ms();
+    char stamped[600];
+    if(n > 512)
+        n = 512;
+    int m = snprintf(stamped, sizeof(stamped), "%lu.%03lu %.*s\n",
+                     (unsigned long)(ms / 1000), (unsigned long)(ms % 1000),
+                     (int)n, s);
+    if(m > 0)
+        p3_queue_put(&s_p3_file, stamped, (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+}
+
 static void* p3_klog_thread(void* arg)
 {
     (void)arg;
