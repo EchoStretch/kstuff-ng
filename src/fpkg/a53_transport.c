@@ -2812,11 +2812,13 @@ static int a53_transport_alias_send_1423(const void *request,
     original_auth = swap_auth(SYSCORE_AUTH_ID);
     if (open_transport_pair(&fd, &kq) != 0)
         goto out;
-    if (polled_text && !coredump_task_layout_known()) {
+    if ((polled_text || spin_ms) && !coredump_task_layout_known()) {
         klog_printf("kstuff-ng: fpkg: coredump task layout unknown; waiting for the kernel event\n");
         polled_text = 0;
     }
-    if (kwrite32(g_state_addr, polled_text ? ~0U : ~0x10U) != 0 ||
+    const int use_polled = (polled_text != 0 || spin_ms != 0) &&
+                           coredump_task_layout_known();
+    if (kwrite32(g_state_addr, use_polled ? ~0U : ~0x10U) != 0 ||
         kwrite32(g_flags_addr, 0x210U) != 0 ||
         kread64_checked(g_buffer_slot, &buffer) != 0 ||
         kread64_checked(g_iommu_slot, &iommu) != 0 ||
@@ -2860,6 +2862,7 @@ static int a53_transport_alias_send_1423(const void *request,
     {
         struct kevent event;
         int events = 0;
+        int reply_complete = 0;
         memset(&event, 0, sizeof(event));
         if (spin_ms) {
             /* Keep overwriting the builder word until the reply header shows
@@ -2875,18 +2878,41 @@ static int a53_transport_alias_send_1423(const void *request,
                                   sizeof(spin_val)) != 0)
                     break;
                 /* Sampled rarely so the check does not slow the race. */
-                uint32_t reply_size = 0;
+                uint32_t reply_magic = 0, reply_size = 0;
                 if ((writes++ & 15U) == 0 &&
+                    kread32_checked(buffer + ALIAS_1423_RESP_OFF,
+                                    &reply_magic) == 0 &&
                     kread32_checked(buffer + ALIAS_1423_RESP_OFF + 8,
                                     &reply_size) == 0 &&
+                    reply_magic == DECI5S_MAGIC &&
                     reply_size > ALIAS_1423_EMPTY_REPLY_SIZE) {
                     consumed = 1;
+                    reply_complete = 1;
                     consumed_ms = alias_1423_now_ms() - begin;
                     break;
                 }
             } while (alias_1423_now_ms() < end);
             klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms\n",
                         consumed, (unsigned long)consumed_ms, writes, spin_ms);
+        }
+        /* The A53 writes its reply header last. With state bit 0x10 set,
+         * kevent is suppressed, so wait for a valid reply after a spin timeout
+         * and then use the verified settled-task check. Without the known task
+         * layout, keep bit 0x10 clear and fall back to the original event. */
+        if (use_polled) {
+            if (!reply_complete &&
+                alias_1423_wait_msgbuf_reply(buffer + ALIAS_1423_RESP_OFF,
+                                             polled_text ? polled_text : 1U) != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled race reply missing\n");
+                goto out;
+            }
+            load_stamp("a53 alias race reply complete");
+            if (wait_coredump_task_idle() != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] raced coredump task did not go idle\n");
+                goto out;
+            }
+            result = 0;
+            goto out;
         }
         {
             const struct timespec timeout = {15, 0};
