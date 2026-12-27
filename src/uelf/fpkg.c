@@ -2184,7 +2184,9 @@ static void fpkg_p2_rearm_lock(uint64_t pa, uint64_t poison,
         return;
     uint64_t restored = __atomic_load_n(&shared_area.gp_probe.restore_tsc[lock],
                                         __ATOMIC_RELAXED);
-    if(uelf_rdtsc() - restored < FPKG_P2_RESTORE_COOLDOWN)
+    const uint64_t now = uelf_rdtsc();
+    /* Another CPU can stamp restore_tsc concurrently (or differ by slight TSC skew). */
+    if(restored && (now <= restored || now - restored < FPKG_P2_RESTORE_COOLDOWN))
         return;
     // A disarm that ran between the armed check and the plant would otherwise leave a stray poison behind.
     if(fpkg_p2_poison_free_lock(pa, poison)

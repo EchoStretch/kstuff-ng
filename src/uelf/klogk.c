@@ -141,7 +141,8 @@ static int klogk_take_token(int cls)
     const unsigned shift = s_klogk_rate[cls].shift;
     const uint64_t now = uelf_rdtsc();
     uint64_t last = __atomic_load_n(&bucket->tsc, __ATOMIC_ACQUIRE);
-    uint64_t earned = !last ? burst : (now - last) >> shift;
+    /* Avoid unsigned underflow resetting bucket->tsc backwards on slight cross-CPU TSC skew. */
+    uint64_t earned = !last ? burst : (now > last ? (now - last) >> shift : 0);
     if(earned)
     {
         // Whoever moves the refill stamp adds the tokens; a full bucket restarts the stamp at now so idle time is not hoarded.

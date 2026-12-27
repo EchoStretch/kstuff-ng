@@ -1076,14 +1076,19 @@ static int fself_p3_release_locks(uint64_t td)
     const uint64_t since = __atomic_exchange_n(&shared_area.fself_p3.holder_tsc, 0, __ATOMIC_ACQ_REL);
     if(since)
     {
+        const uint64_t now = uelf_rdtsc();
         // Only the holder releases, so this read-compare-store has no competing writer.
-        const uint64_t held = uelf_rdtsc() - since;
-        if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+        // Guard against slight cross-core TSC skew if the thread migrates while holding.
+        if(now > since)
         {
-            __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
-            __atomic_store_n(&shared_area.fself_p3.max_hold_site,
-                             __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
-                             __ATOMIC_RELAXED);
+            const uint64_t held = now - since;
+            if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+            {
+                __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared_area.fself_p3.max_hold_site,
+                                 __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
+                                 __ATOMIC_RELAXED);
+            }
         }
     }
     __atomic_store_n(&shared_area.fself_p3.holder, 0, __ATOMIC_RELEASE);
