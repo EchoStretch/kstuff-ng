@@ -767,6 +767,12 @@ struct kstuff_snapshot
     uint64_t fpkg_plaintext_key_pairs_outstanding;
 };
 
+struct kstuff_fake_key_gens
+{
+    uint32_t seq;
+    uint32_t slot[SHARED_FAKE_KEY_SLOTS];
+};
+
 struct shared_area_layout
 {
     uint64_t bitmask;
@@ -795,6 +801,7 @@ struct shared_area_layout
     struct kstuff_gp_probe gp_probe;
     struct kstuff_fself_p3 fself_p3;
     struct kstuff_aslr_notf aslr_notf;
+    struct kstuff_fake_key_gens fake_key_gens;
 #if KSTUFF_KLOGK
     struct kstuff_klogk klogk;
 #endif
@@ -829,17 +836,19 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_entry) == 24, "unexpected ioctl co
 _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl com table size");
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
+_Static_assert(sizeof(struct kstuff_fake_key_gens) == 256, "unexpected fake_key_gens size");
 #define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + SHARED_FPKG_SCOPE_SLOTS * 4 * sizeof(uint64_t))
 #define KSTUFF_FSELF_P3_SIZE sizeof(struct kstuff_fself_p3)
 #define KSTUFF_ASLR_NOTF_SIZE sizeof(struct kstuff_aslr_notf)
+#define KSTUFF_FAKE_KEY_GENS_SIZE sizeof(struct kstuff_fake_key_gens)
 #if KSTUFF_KLOGK
 #define KSTUFF_KLOGK_SIZE sizeof(struct kstuff_klogk)
 #else
 #define KSTUFF_KLOGK_SIZE 0
 #endif
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE + KSTUFF_KLOGK_SIZE, "unexpected shared_area size");
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE, "unexpected non-OBS shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE + KSTUFF_KLOGK_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

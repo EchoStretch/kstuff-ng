@@ -1004,8 +1004,27 @@ static void try_emulate_plaintext_clear_key_missing(uint64_t* regs)
 }
 
 
-#define IDX_TO_HANDLE(x) (0x13374100 | ((uint8_t)((x)+1)))
-#define HANDLE_TO_IDX(x) ((((x) & 0xffffff00) == 0x13374100 ? ((int)(uint8_t)(x)) : (int)0) - 1)
+/*
+ * Legacy verifySuperBlock resumes at the mailbox return, so the kernel's
+ * registerMountKey() inserts the returned handles into a global mount-key
+ * RB tree keyed by handle alone.  If ClearKey is skipped or emulated without
+ * removing them, reusing the same handle on a later mount makes
+ * registerMountKey() fail with EEXIST (-17).  Stamp each pair with a global
+ * monotonic 16-bit generation (1..0xffff, stored in shared_area alongside the
+ * key slot so stale handles and unrelated 0x13xxxxxx handles are rejected).
+ */
+static uint16_t fpkg_next_handle_generation(void)
+{
+    uint32_t seq = __atomic_fetch_add(&shared_area.fake_key_gens.seq, 1u, __ATOMIC_RELAXED);
+    return (uint16_t)((seq % 0xffffu) + 1u);
+}
+
+#define IDX_TO_HANDLE(x, gen) (0x13000000u | (((uint32_t)(uint16_t)(gen)) << 8) | (uint32_t)(uint8_t)((x) + 1))
+#define HANDLE_TO_GEN(x) ((uint16_t)(((uint32_t)(x) >> 8) & 0xffffu))
+#define HANDLE_TO_IDX(x) (((((uint32_t)(x) & 0xff000000u) == 0x13000000u) \
+    && HANDLE_TO_GEN(x) != 0 \
+    && (uint8_t)(x) >= 1 && (uint8_t)(x) <= SHARED_FAKE_KEY_SLOTS) \
+    ? ((int)(uint8_t)(x) - 1) : -1)
 
 struct crypto_message_result
 {
@@ -1137,7 +1156,7 @@ static struct crypto_message_info inspect_crypto_message(
     if(is_xts_message(msg_data))
     {
         int key_idx = HANDLE_TO_IDX(msg_data[5]);
-        if(key_idx < 0 || !get_fake_key(key_idx, key))
+        if(key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(msg_data[5]), key))
         {
             METRIC_INC(fpkg_reject_xts_non_fake);
         }
@@ -1157,7 +1176,7 @@ static struct crypto_message_info inspect_crypto_message(
         {
             METRIC_INC(fpkg_reject_hmac_bad_shape);
         }
-        else if(key_idx < 0 || !get_fake_key(key_idx, key))
+        else if(key_idx < 0 || !get_fake_key(key_idx, HANDLE_TO_GEN(msg_data[20]), key))
         {
             METRIC_INC(fpkg_reject_hmac_non_fake);
         }
@@ -1842,17 +1861,18 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
         uint8_t ek[32] = {}, sk[32] = {};
         if(pfs_derive_fake_keys(eekpfs, crypt_seed, ek, sk))
         {
-            int key1 = register_fake_key(ek);
+            uint16_t gen = fpkg_next_handle_generation();
+            int key1 = register_fake_key(ek, gen);
             if(key1 >= 0)
             {
-                int key2 = register_fake_key(sk);
+                int key2 = register_fake_key(sk, gen);
                 if(key2 >= 0)
                 {
-                    uint32_t fake_resp[4] = {0, 0, IDX_TO_HANDLE(key1), IDX_TO_HANDLE(key2)};
+                    uint32_t fake_resp[4] = {0, 0, IDX_TO_HANDLE(key1, gen), IDX_TO_HANDLE(key2, gen)};
                     if(copy_to_kernel(regs[RDX], fake_resp, sizeof(fake_resp)))
                     {
-                        unregister_fake_key(key2);
-                        unregister_fake_key(key1);
+                        unregister_fake_key(key2, gen);
+                        unregister_fake_key(key1, gen);
                         return 0;
                     }
                     regs[RIP] = lr;
@@ -1862,7 +1882,7 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
                     observe_current_syscall_emulated();
                 }
                 else
-                    unregister_fake_key(key1);
+                    unregister_fake_key(key1, gen);
             }
         }
     }
@@ -1875,7 +1895,7 @@ int try_handle_fpkg_mailbox(uint64_t* regs, uint64_t lr)
             return 0;
 
         int key = HANDLE_TO_IDX(handle);
-        if(key >= 0 && claim_fake_key(key))
+        if(key >= 0 && claim_fake_key(key, HANDLE_TO_GEN(handle)))
         {
             if(zero_clear_key_response(regs[RDX]))
             {
@@ -2904,13 +2924,14 @@ static uint64_t fpkg_p2_emulate_verify_superblock(uint64_t* regs)
     || copy_from_kernel(eekpfs, regs[R13], sizeof(eekpfs))
     || !pfs_derive_fake_keys(eekpfs, crypt_seed, ek, sk))
         return FPKG_P2_FAIL_SUPER_DERIVE;
-    int key1 = register_fake_key(ek);
+    uint16_t gen = fpkg_next_handle_generation();
+    int key1 = register_fake_key(ek, gen);
     if(key1 < 0)
         return FPKG_P2_FAIL_SUPER_KEYS;
-    int key2 = register_fake_key(sk);
+    int key2 = register_fake_key(sk, gen);
     if(key2 < 0)
     {
-        unregister_fake_key(key1);
+        unregister_fake_key(key1, gen);
         return FPKG_P2_FAIL_SUPER_KEYS;
     }
     uint8_t request[0x80];
@@ -2918,16 +2939,16 @@ static uint64_t fpkg_p2_emulate_verify_superblock(uint64_t* regs)
     uint32_t* response = (uint32_t*)request;
     response[0] = 0;
     response[1] = 0;
-    response[2] = IDX_TO_HANDLE(key1);
-    response[3] = IDX_TO_HANDLE(key2);
+    response[2] = IDX_TO_HANDLE(key1, gen);
+    response[3] = IDX_TO_HANDLE(key2, gen);
     if(copy_to_kernel(rbp - 0x130, request, sizeof(request))
     || copy_u64_to_kernel(rbp - 0x168, ~0ull)
     || copy_u64_to_kernel(rbp - 0x170, 0)
     || copy_u64_to_kernel(rbp - 0x178, 0)
     || copy_u64_to_kernel(rbp - 0x180, 0))
     {
-        unregister_fake_key(key2);
-        unregister_fake_key(key1);
+        unregister_fake_key(key2, gen);
+        unregister_fake_key(key1, gen);
         return FPKG_P2_FAIL_SUPER_COPY;
     }
     regs[RAX] = 0;
@@ -2969,8 +2990,10 @@ static uint64_t fpkg_p2_finish_clear_key(uint64_t* regs,
                                           __ATOMIC_RELAXED);
     KLOGK(KLOGK_ROUTINE, "P2 clear fake pair=%lx stock rc=0x%lx", pair,
           regs[RAX]);
-    int released = unregister_fake_key(HANDLE_TO_IDX((uint32_t)(pair >> 32)));
-    released &= unregister_fake_key(HANDLE_TO_IDX((uint32_t)pair));
+    uint32_t xts_h = (uint32_t)(pair >> 32);
+    uint32_t cmac_h = (uint32_t)pair;
+    int released = unregister_fake_key(HANDLE_TO_IDX(xts_h), HANDLE_TO_GEN(xts_h));
+    released &= unregister_fake_key(HANDLE_TO_IDX(cmac_h), HANDLE_TO_GEN(cmac_h));
     regs[RAX] = 0;
     METRIC_INC(clear_key_emulated);
     observe_current_syscall_emulated();
@@ -3001,8 +3024,8 @@ static uint64_t fpkg_p2_emulate_clear_key(uint64_t* regs,
     if(!synthetic && fake_xts >= 0 && fake_cmac >= 0 && fake_xts != fake_cmac)
     {
         uint8_t probe_key[32];
-        legacy_fake = get_fake_key(fake_xts, probe_key)
-                   && get_fake_key(fake_cmac, probe_key);
+        legacy_fake = get_fake_key(fake_xts, HANDLE_TO_GEN(xts), probe_key)
+                   && get_fake_key(fake_cmac, HANDLE_TO_GEN(cmac), probe_key);
     }
     // Only the synthetic pair misses the kernel key tree; any real pair is ClearKey's to handle.
     if(!synthetic && !legacy_fake)
