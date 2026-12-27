@@ -123,7 +123,7 @@ src/kelf_notf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 -DKELF_NO_TF $< -o $@
 
 src/kelf_notf: src/kelf_notf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/blob_embed.o: src/blob_embed.c src/kelf src/kelf_notf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -215,7 +215,12 @@ $(BEARSSL_LIB): $(MODULE)/overrides.h | modules
 
 ISAL_OBJDIR := $(ISA_L)/bin/ps5-zen2-minimal
 ISAL_LIB    := $(ISA_L)/bin/isa-l_crypto.a
-ISAL_CFLAGS := -O3 -fPIC -ffunction-sections -fdata-sections -fno-stack-protector -fdeclspec \
+ISAL_CFLAGS := -O3 -fPIC -ffunction-sections -fdata-sections -fno-stack-protector
+# macOS / Clang needs -fdeclspec for __declspec(align) in isa-l headers;
+# GCC rejects the flag, so only add it when the host compiler is Clang.
+ifeq ($(findstring clang,$(HOSTCC)),clang)
+ISAL_CFLAGS += -fdeclspec
+endif
                -U_FORTIFY_SOURCE -DNO_COMPAT_ISAL_CRYPTO_API_2_24 -DSAFE_PARAM \
                -I$(ISA_L)/include
 ISAL_ASFLAGS := -f elf64 -D SAFE_DATA -I$(ISA_L)/ -I$(ISA_L)/include/ \
