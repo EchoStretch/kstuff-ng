@@ -6,6 +6,8 @@ include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 .DELETE_ON_ERROR:
 
 CFLAGS += -Wall -Werror -Os -g0
+# clang 23 treats the volatile-zero string offset idiom as an error under -Werror.
+CFLAGS += -Wno-string-plus-int
 # Emit header/.inc dependencies so edits to included files rebuild their
 # consumers. Without this, editing e.g. src/fpkg/fpkg_profiles.inc silently
 # leaves a stale object linked into kstuff.elf.
@@ -20,6 +22,14 @@ KSTUFF_RIK_PROBE ?= 0
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
 # Pause after each load marker so klog survives a panic; costs ~7 s per load
 KSTUFF_DIAG_SLOW ?= $(KSTUFF_RIK_PROBE)
+# Diagnostic: mirror klog_printf to stdout (visible on the elfldr TCP connection).
+KSTUFF_DIAG_STDOUT ?= 0
+# Diagnostic: read kernel text through the direct-map physical alias and stream to the host.
+KSTUFF_DIAG_TEXTDUMP ?= 0
+# Diagnostic markers written from KELF/UELF into shared_area.diag_marker.
+KSTUFF_DIAG_MARKERS ?= 0
+# Diagnostic: arm SblPfs:sx on every FPKG nmount and log verifyImage sx return state (retail probe).
+KSTUFF_DIAG_RETAIL_PROBE ?= 0
 # 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
 KSTUFF_FPKG_P2 ?= $(KSTUFF_KELF_NO_TF)
 ifneq ($(KSTUFF_FPKG_P2),0)
@@ -48,7 +58,10 @@ $(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
 endif
 endif
 KSTUFF_FSELF_P3_NOXO ?= 1
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE) -DKSTUFF_DIAG_TEXTDUMP=$(KSTUFF_DIAG_TEXTDUMP) -DKSTUFF_DIAG_MARKERS=$(KSTUFF_DIAG_MARKERS) -DKSTUFF_DIAG_RETAIL_PROBE=$(KSTUFF_DIAG_RETAIL_PROBE)
+ifneq ($(KSTUFF_DIAG_STDOUT),0)
+CPPFLAGS += -Dklog_printf=diag_klog_printf
+endif
 CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW)
 ifneq ($(KSTUFF_KELF_NO_TF),0)
 KELF_ASFLAGS := -DKELF_NO_TF
@@ -94,6 +107,7 @@ FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
 YASM   ?= yasm
 NASM   ?= nasm
 HOSTCC ?= gcc
+KELF_LD ?= $(HOSTCC)
 HOSTAR    ?= ar
 HOSTSTRIP ?= strip
 
@@ -129,7 +143,7 @@ src/kelf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 $(KELF_ASFLAGS) $< -o $@
 
 src/kelf: src/kelf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
 src/blob_embed.o: src/blob_embed.c src/kelf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
