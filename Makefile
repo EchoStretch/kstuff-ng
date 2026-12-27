@@ -99,7 +99,7 @@ LDLIBS := -lkernel \
 all: kstuff.elf
 
 kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(LDLIBS) -Wl,-s
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(BEARSSL_LIB) $(LDLIBS) -Wl,-s
 
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -222,6 +222,9 @@ modules:
 	test -f "$(BEARSSL_SENTINEL)" && test -f "$(ISAL_SENTINEL)"
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
+kstuff.elf: $(BEARSSL_LIB)
+src/fpkg/fpkg_license.o: CPPFLAGS += -iquote $(MODULE)
+src/fpkg/fpkg_license.o: | modules
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
                 -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
@@ -293,9 +296,20 @@ src/uelf/crt.o: src/uelf/crt.asm
 
 FPKG_KEY_TEST := $(FPKG_BUILD)/fpkg_key_test
 
-$(FPKG_KEY_TEST): src/uelf/hosttest/fpkg_key_test.c src/uelf/fpkg_key.c src/uelf/fpkg_key.h src/uelf/sha256.c src/uelf/sha256.h src/uelf/fpu.h $(ISAL_LIB) | $(FPKG_BUILD)
-	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $(ISA_L)/include \
+$(FPKG_KEY_TEST): src/uelf/hosttest/fpkg_key_test.c src/uelf/fpkg_key.c src/uelf/fpkg_key.h src/uelf/sha256.c src/uelf/sha256.h src/uelf/fpu.h include/sha3_256.h $(ISAL_LIB) | $(FPKG_BUILD)
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude -isystem $(ISA_L)/include \
 	  -Wl,--wrap=isal_sha256_ctx_submit_single -o $@ src/uelf/hosttest/fpkg_key_test.c src/uelf/sha256.c $(ISAL_LIB)
+
+FPKG_LICENSE_TEST := $(FPKG_BUILD)/fpkg_license_test
+$(FPKG_LICENSE_TEST): src/fpkg/hosttest/license_test.c src/fpkg/fpkg_license.c src/fpkg/fpkg_license.h include/sha3_256.h $(BEARSSL_LIB) | $(FPKG_BUILD)
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+	  -D_GNU_SOURCE -iquote $(MODULE) -Isrc/fpkg/hosttest -Iinclude -Isrc/fpkg -o $@ $< $(BEARSSL_LIB)
+
+# FPKG_LICENSE_ROOT names a directory with user/app, user/addcont and
+# user/license copied from a console; the licenses are repaired in place.
+.PHONY: test-fpkg-license
+test-fpkg-license: $(FPKG_LICENSE_TEST)
+	./$(FPKG_LICENSE_TEST) $(FPKG_LICENSE_ROOT)
 
 .PHONY: test-fpkg-key
 test-fpkg-key: $(FPKG_KEY_TEST)
@@ -327,7 +341,7 @@ test-fpkg-mount: $(FPKG_MOUNT_TEST_BINS) src/core/shellcore_hooks/fpkg_mount.bin
 
 src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
                include/structs.h \
-               include/fpkg-control.h include/fpkg-keytab.h include/fpkg-resume.h \
+               include/fpkg-control.h include/fpkg-keytab.h include/fpkg-resume.h include/sha3_256.h \
                include/fpkg-firmware-profile.h include/fpkg-firmware-policy.h \
                src/uelf/crt.o $(BEARSSL_LIB) $(ISAL_LIB) $(BUILD_CONFIG)
 	$(HOSTCC) -Wl,-Bsymbolic -Wl,-gc-sections -ffunction-sections -fdata-sections \

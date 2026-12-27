@@ -208,6 +208,7 @@ The NG build uses the root Makefile. The older kstuff-lite build script and debu
 | **`ps5-kstuff is already loaded`** | The payload detected an existing kstuff instance and refused to initialize again. Check whether your startup workflow already loads it. |
 | **`your firmware is not supported`** | Check the release range and exact firmware/console combination. The message can identify the core or ShellCore stage. |
 | **`FPKG patch installation failed. FPKG is disabled.`** | FPKG readiness was not established. Save the accompanying `kstuff-ng: fpkg:` logs and report the installation stage and result. |
+| **DLC stays locked** | An FPKG only gets its license if kstuff is loaded while it installs. On firmware with FPKG support, kstuff adds missing licenses when it loads, so install the DLC, then restart the console and load kstuff. If it is still locked, attach the `kstuff-ng: license:` logs. |
 | **`app.db patch failed`** | Capture the SQLite error text along with the payload version and the preceding initialization logs. |
 | **Problems after rest mode** | Include whether the failure occurred during suspend, resume, or the next app launch, and attach the `kstuff-ng: fpkg-resume:` logs if available. |
 
