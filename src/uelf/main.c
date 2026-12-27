@@ -44,42 +44,24 @@ extern char mprotect_fix_start[];
 #endif
 
 #ifndef FREEBSD
-// Indirect syscall(SYS_mprotect, ...) / __syscall(...) enter via SYS_syscall /
-// SYS___syscall; the ABI-fixed numbers are 0 and 198 on FreeBSD/PS5.
-#ifndef SYS_syscall
-#define SYS_syscall 0
-#endif
-#ifndef SYS___syscall
-#define SYS___syscall 198
-#endif
 static void widen_mprotect_max_prot(uint64_t* regs)
 {
     if(!uelf_is_no_tf())
         return;
 
     uint64_t td = regs[RDI];
-    uint64_t frame, proc, nr, addr, len, prot;
+    uint64_t proc;
+    uint64_t uap[3];
 
-    if(copy_u64_from_kernel(&frame, td + td_frame) || !frame
-    || copy_u64_from_kernel(&proc, td + td_proc) || !proc
-    || copy_u64_from_kernel(&nr, frame + iret_rax))
+    // sy_call(td, uap) receives unpacked syscall arguments in rsi for direct
+    // mprotect, indirect syscall/__syscall, and KEKCALL_REMOTE_SYSCALL alike.
+    if(copy_u64_from_kernel(&proc, td + td_proc) || !proc
+    || copy_from_kernel(uap, regs[RSI], sizeof(uap)))
         return;
 
-    // A direct `syscall` leaves addr/len/prot in rdi/rsi/rdx. An indirect
-    // syscall(SYS_mprotect, ...) leaves the real number in rdi and shifts the
-    // args by one, so prot lands in r10. Decode by the original number or the
-    // walk looks up garbage (the syscall number) and never widens anything.
-    if(nr == SYS_syscall || nr == SYS___syscall)
-    {
-        if(copy_u64_from_kernel(&addr, frame + iret_rsi)
-        || copy_u64_from_kernel(&len,  frame + iret_rdx)
-        || copy_u64_from_kernel(&prot, frame + iret_r10))
-            return;
-    }
-    else if(copy_u64_from_kernel(&addr, frame + iret_rdi)
-    || copy_u64_from_kernel(&len,  frame + iret_rsi)
-    || copy_u64_from_kernel(&prot, frame + iret_rdx))
-        return;
+    uint64_t addr = uap[0];
+    uint64_t len = uap[1];
+    uint64_t prot = uap[2];
 
     if(!len || addr + len < addr)
         return;
@@ -89,11 +71,9 @@ static void widen_mprotect_max_prot(uint64_t* regs)
     if((prot & 7) == 0)
         return;
 
-    // Wine maps image sections and then mprotects .text RX. The 14.x kernel
-    // rejects adding exec when the vmem entry's max_protection does not allow
-    // it, so widen max_protection first and let the stock mprotect run.
-    // UELF is a separate image and cannot call kstuff_widen_max_prot() from
-    // core_main, so the entry walk is repeated here with the same offsets.
+    // The 14.x kernel rejects adding exec (or write) when the vmem entry's
+    // max_protection does not allow it, so widen max_protection first and let
+    // the stock mprotect update the page tables.
     uint64_t vmspace, entry;
     if(copy_u64_from_kernel(&vmspace, proc + 0x200) || !vmspace
     || copy_u64_from_kernel(&entry, vmspace + 0x1d0) || !entry)
