@@ -936,7 +936,7 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
                 reuse ? "preparation rejected; reusing verified FPKG patch"
                       : "manager: validation begin");
     if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
-       (kernel_get_fw_version() >> 16) >= 0x1400U &&
+       (kernel_get_fw_version() >> 16) >= 0x1160U &&
        wait_for_app_swap_idle(monitor->event_flag))
         return 1;
     int result = restore_fpkg_ready(monitor->event_flag, reuse);
