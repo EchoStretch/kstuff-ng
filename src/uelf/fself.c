@@ -1679,16 +1679,16 @@ static int fself_p3_handle_woken(uint64_t* regs, uint64_t td)
 
 int try_handle_fself_p3_gp(uint64_t* regs)
 {
-    // sx_xlock reads the owner through r13 (spin, no lock held) or rcx (sleepq chain lock held); rax may hold the word too.
+    // _sx_xlock_hard only dereferences the owner through r13 (spin), rcx (sleepq chain lock held),
+    // or rax (td_locks++ with KSTUFF_FSELF_P3_WOKEN). Checking only those three registers avoids
+    // hijacking an unrelated #GP that happens to carry a stale tag in another register.
     int reg = -1;
     if(is_fself_p3_tag(regs[R13]))
         reg = R13;
     else if(is_fself_p3_tag(regs[RCX]))
         reg = RCX;
-    else
-        for(int i = 0; i <= R15; i++)
-            if(is_fself_p3_tag(regs[i]))
-                reg = i;
+    else if(is_fself_p3_tag(regs[RAX]))
+        reg = RAX;
     if(reg < 0)
         return 0;
     uint64_t* word = fself_p3_word();
