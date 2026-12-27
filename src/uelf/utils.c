@@ -6,6 +6,7 @@
 #include "structs.h"
 #include "traps.h"
 #include "fpkg.h"
+#include "syscall_fixes.h"
 
 static int copy_from_kernel_raw(void* dst, uint64_t src, uint64_t sz)
 {
@@ -1288,9 +1289,13 @@ void handle_utils_trap(uint64_t* regs, uint32_t trapno)
         if(uelf_is_no_tf()
         && (tail[1] & (SYSCALL_EXIT_FPKG_P2_DISARM | SYSCALL_EXIT_FPKG_P2_RESERVE)))
             fpkg_p2_syscall_exit(tail[1]);
+        if(uelf_is_no_tf() && (tail[1] & SYSCALL_EXIT_ASLR_DISARM))
+            aslr_notf_syscall_exit(tail[1]);
         regs[RSP] += FRAME_QWORDS * sizeof(uint64_t);
         regs[RIP] = tail[8];
         finish_npdrm_ioctl_state();
         observe_current_syscall_finish();
     }
+    else if(uelf_is_no_tf() && trapno == ASLR_NOTF_TRAP_VOP_RETURN)
+        aslr_notf_handle_vop_return(regs);
 }

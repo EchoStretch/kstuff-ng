@@ -182,6 +182,38 @@ struct kstuff_fpkg_p2_clear_stats
 
 /* "auth sm sx" owner word while free and hooked: every authmgr acquirer's owner-state read faults into UELF. */
 #define KSTUFF_FSELF_P3_FREE 0xdeb0c0ffee000000ull
+/* Non-canonical owner planted in "application lock" during SYS_execve on 14.22-14.42. */
+#define KSTUFF_ASLR_LOCK_POISON 0xdeadc0ffee000000ull
+/* Planted over the exec_self_imgact return slot of the application-lock helper. */
+#define KSTUFF_ASLR_RET_TAG 0xdeacc0ffee000000ull
+
+enum { SHARED_ASLR_NOTF_SLOTS = 8 };
+
+struct kstuff_aslr_notf_slot
+{
+    uint64_t td;
+    uint64_t ret_slot;
+};
+
+/* No-TF ASLR disable (0x400000) via "application lock" during SYS_execve on 14.22-14.42. */
+struct kstuff_aslr_notf
+{
+    /* Published last; nonzero enables the hook. */
+    uint64_t lock;
+    uint64_t word_pa;
+    uint64_t guard;
+    uint64_t vop_fn;
+    uint64_t vop_str;
+    uint64_t armed;
+    uint64_t pending;
+    uint64_t restore_tsc;
+    uint64_t arm_calls;
+    uint64_t disarm_calls;
+    uint64_t gp_hits;
+    uint64_t hijacks;
+    uint64_t applied;
+    struct kstuff_aslr_notf_slot slots[SHARED_ASLR_NOTF_SLOTS];
+};
 /* Owner word while UELF holds "auth sm sx" for one authmgr call; contenders are parked on the shadow sx. */
 #define KSTUFF_FSELF_P3_HELD 0xdeafc0ffee000000ull
 /* Planted as a parked contender's sx_xlock owner value ([rbp-0x50] and r15): taking the shadow sx then faults at td_locks++, and writes this owner. */
@@ -762,6 +794,7 @@ struct shared_area_layout
     uint64_t fpkg_resume_shadow_kernel;
     struct kstuff_gp_probe gp_probe;
     struct kstuff_fself_p3 fself_p3;
+    struct kstuff_aslr_notf aslr_notf;
 #if KSTUFF_KLOGK
     struct kstuff_klogk klogk;
 #endif
@@ -798,14 +831,15 @@ _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log siz
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
 #define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + SHARED_FPKG_SCOPE_SLOTS * 4 * sizeof(uint64_t))
 #define KSTUFF_FSELF_P3_SIZE sizeof(struct kstuff_fself_p3)
+#define KSTUFF_ASLR_NOTF_SIZE sizeof(struct kstuff_aslr_notf)
 #if KSTUFF_KLOGK
 #define KSTUFF_KLOGK_SIZE sizeof(struct kstuff_klogk)
 #else
 #define KSTUFF_KLOGK_SIZE 0
 #endif
 #if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_KLOGK_SIZE, "unexpected shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE, "unexpected shared_area size");
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_KLOGK_SIZE, "unexpected non-OBS shared_area size");
+_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_KLOGK_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

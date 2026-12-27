@@ -250,12 +250,12 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     }
     if(IS(execve))
     {
-        if(!uelf_is_no_tf())
-        {
-            METRIC_INC(syscall_fself_dispatches);
-            observe_syscall_armed(KSTUFF_SYSCALL_EXECVE);
+        METRIC_INC(syscall_fself_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_EXECVE);
+        if(uelf_is_no_tf())
+            handle_aslr_notf_execve(regs);
+        else
             handle_fself_syscall(regs);
-        }
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(dynlib_load_prx))
@@ -476,7 +476,11 @@ static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 {
     if(uelf_is_no_tf())
     {
+        if(try_handle_aslr_notf_return(regs))
+            return 1;
         if(try_handle_fpkg_p2_return(regs))
+            return 1;
+        if(try_handle_aslr_notf_gp(regs))
             return 1;
         if(try_handle_gp_probe(regs))
             return 1;
@@ -537,6 +541,7 @@ void handle(uint64_t* regs)
         fpkg_p2_rearm();
         // A handover or heal leaves "auth sm sx" natively free; re-plant the hook as soon as anything enters UELF.
         fself_p3_rearm();
+        aslr_notf_rearm();
     }
 #endif
     if(__builtin_expect(!initial_from_user && !initial_from_copyio, 1)

@@ -2086,12 +2086,15 @@ if (fwver < 0x1400) {
 
 #ifdef USE_INT3_SYSCALL_HOOK
     // On 14.xx no-TF, hooks that arm kernel debug-register breakpoints cannot be used (kernel #DB never returns).
-    // Only getppid (kekcall), mprotect (max_prot), and ShellCore's nmount/unmount/ioctl (P2/userland) run there.
+    // Only getppid (kekcall), mprotect (max_prot), execve (no-TF ASLR 0x400000 on 14.22-14.42),
+    // and ShellCore's nmount/unmount/ioctl (P2/userland) run there.
     static const int syscalls_to_hook_for_ps4_notf[] = {
+        SYS_execve,
         SYS_getppid,
         SYS_mprotect
     };
     static const int syscalls_to_hook_for_ps5_notf[] = {
+        SYS_execve,
         SYS_getppid,
         SYS_mprotect
     };
@@ -2405,6 +2408,61 @@ if (fwver < 0x1400) {
             else
                 klog_printf("kstuff-ng: DIAG FSELF P3 auth sm sx not found at kdata+0x20a4648 (name=0x%lx word=0x%lx handle=0x%lx); FSELF hooks off\n",
                             (unsigned long)name, (unsigned long)word, (unsigned long)handle);
+        }
+        {
+            // No-TF ASLR disable across 14.00-14.42:
+            // - 14.00-14.20: "rtld stats lock" mtx in dynlib_obj_create (before self_parse_phdrs)
+            // - 14.22-14.42: "application lock" sx in exec_self_imgact's pre-ASLR helper (before VOP_UNLOCK)
+            uint64_t lock = 0, vop_fn = 0, vop_str = 0;
+            int is_mtx = 0;
+            switch(fwver)
+            {
+            case 0x1400:
+            case 0x1410: lock = kdata_base + 0x3070a18; vop_fn = kdata_base - 0x95a5d0; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
+            case 0x1420: lock = kdata_base + 0x3071828; vop_fn = kdata_base - 0x95a590; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
+            case 0x1422: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x602e4e; break;
+            case 0x1423: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x5d9f79; break;
+            case 0x1440: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x5da5f1; break;
+            case 0x1442: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x6e08d6; break;
+            }
+            if(lock && vop_fn && vop_str)
+            {
+                uint64_t name = kread8(lock);
+                uint64_t flags = kread8(lock + 8);
+                uint64_t word = kread8(lock + 0x18);
+                uint64_t guard = kdata_base + 0x2c6c310;
+                uint64_t guard_val = kread8(guard);
+                uint64_t vop_str_head = kread8(vop_str);
+                int name_ok = name >= kdata_base && name < kdata_base + 0x2800000
+                           && (is_mtx
+                               ? (kread8(name) == 0x61747320646c7472ull /* "rtld sta" */
+                               && kread8(name + 8) == 0x006b636f6c207374ull /* "ts lock\0" */)
+                               : (kread8(name) == 0x746163696c707061ull /* "applicat" */
+                               && kread8(name + 8) == 0x6b636f6c206e6f69ull /* "ion lock" */
+                               && !(kread8(name + 16) & 0xff)));
+                int aux_ok = is_mtx
+                           ? ((uint32_t)vop_str_head <= 3)
+                           : (vop_str_head == 0x646c6975422f3a57ull /* "W:/Build" */);
+                int lock_ok = name_ok
+                           && (flags & 0x10010) == 0x10000
+                           && (word == (is_mtx ? 4ull : 1ull) || (word >> 48) == 0xffff)
+                           && aux_ok
+                           && guard_val;
+                uint64_t aslr = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, aslr_notf);
+                uint64_t cfg[3] = { guard, vop_fn, vop_str };
+                if(lock_ok
+                && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, guard), cfg, sizeof(cfg)) == sizeof(cfg)
+                && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, lock), &lock, sizeof(lock)) == sizeof(lock))
+                    klog_printf("kstuff-ng: DIAG ASLR no-TF armed on %s 0x%lx (fn=0x%lx)\n",
+                                is_mtx ? "rtld stats lock" : "application lock",
+                                (unsigned long)lock, (unsigned long)vop_fn);
+                else
+                    klog_printf("kstuff-ng: DIAG ASLR no-TF skipped (name=0x%lx flags=0x%lx word=0x%lx guard=0x%lx aux=0x%lx)\n",
+                                (unsigned long)name, (unsigned long)flags, (unsigned long)word,
+                                (unsigned long)guard_val, (unsigned long)vop_str_head);
+            }
+            else
+                klog_printf("kstuff-ng: DIAG ASLR no-TF unsupported on fw 0x%lx\n", (unsigned long)fwver);
         }
 #if KSTUFF_KLOGK
         {
