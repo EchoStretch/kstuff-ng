@@ -215,14 +215,14 @@ $(BEARSSL_LIB): $(MODULE)/overrides.h | modules
 
 ISAL_OBJDIR := $(ISA_L)/bin/ps5-zen2-minimal
 ISAL_LIB    := $(ISA_L)/bin/isa-l_crypto.a
-ISAL_CFLAGS := -O3 -fPIC -ffunction-sections -fdata-sections -fno-stack-protector
+ISAL_CFLAGS := -O3 -fPIC -ffunction-sections -fdata-sections -fno-stack-protector \
+               -U_FORTIFY_SOURCE -DNO_COMPAT_ISAL_CRYPTO_API_2_24 -DSAFE_PARAM \
+               -I$(ISA_L)/include
 # macOS / Clang needs -fdeclspec for __declspec(align) in isa-l headers;
 # GCC rejects the flag, so only add it when the host compiler is Clang.
 ifeq ($(findstring clang,$(HOSTCC)),clang)
 ISAL_CFLAGS += -fdeclspec
 endif
-               -U_FORTIFY_SOURCE -DNO_COMPAT_ISAL_CRYPTO_API_2_24 -DSAFE_PARAM \
-               -I$(ISA_L)/include
 ISAL_ASFLAGS := -f elf64 -D SAFE_DATA -I$(ISA_L)/ -I$(ISA_L)/include/ \
                 -I$(ISA_L)/aes/ -I$(ISA_L)/sha256_mb/ -I$(ISA_L)/intel-ipsec-mb/lib/
 ISAL_OBJS := $(ISAL_OBJDIR)/isa_l_crypto_ps5_minimal.o \
