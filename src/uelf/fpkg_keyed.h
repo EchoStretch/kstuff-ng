@@ -32,6 +32,7 @@ enum {
     FPKG_KEYTAB_FAIL_MAP = 1 << 4,       /* no DMEM translation */
     FPKG_KEYTAB_FAIL_FOREIGN = 1 << 5,   /* bytes kstuff did not write */
     FPKG_KEYTAB_FAIL_GC_LOCK = 1 << 6,   /* a failed mount could not be cleaned up */
+    FPKG_KEYTAB_FAIL_RING_SIZE = 1 << 7, /* the rings do not end where the table's range starts */
 };
 
 /* Whether BEGIN may claim an encrypted package at all. */

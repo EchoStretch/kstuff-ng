@@ -169,6 +169,7 @@ struct fpkg_state {
 struct fpkg_context {
     const struct fpkg_patch_transport *transport;
     const struct fpkg_profile *profile;
+    int key_hook; /* Encrypted FPKGs are supported here. */
     struct fpkg_images images;
 };
 
@@ -301,10 +302,6 @@ static int fpkg_encode_branch26(uint32_t opcode, uint64_t from, uint64_t to,
     return 0;
 }
 
-static int fpkg_has_key_hook(const struct fpkg_profile *p) {
-    return p->firmware == FPKG_KEY_HOOK_FIRMWARE;
-}
-
 static int fpkg_build_images(struct fpkg_context *ctx) {
     const struct fpkg_profile *p = ctx->profile;
 
@@ -416,7 +413,7 @@ static int fpkg_build_images(struct fpkg_context *ctx) {
                             p->runtime_cave_va + 0x3cU,
                             &ctx->images.legacy_hook[1]) != 0)
         return -1;
-    if (fpkg_has_key_hook(p) &&
+    if (ctx->key_hook &&
         (fpkg_encode_branch26(
              0x94000000U, p->dispatch_va,
              FPKG_KEY_HOOK_VA + FPKG_KEY_HOOK_QUEUE_OFF,
@@ -1206,6 +1203,37 @@ _Static_assert(FPKG_KEY_RECORD_QUEUE + 1 == FPKG_BOOTSTRAP_INTERNAL_END &&
                    FPKG_BOOTSTRAP_CAVES_END - FPKG_BOOTSTRAP_GUARDS,
                "key hook plan layout");
 
+/* Stock words that show the code the hook relies on is the code it was written
+ * for. Most versions have no A53 dump to compare. A shifted or changed function
+ * differs in at least one of them. */
+static const struct {
+    uint32_t address, word;
+} fpkg_key_stock[] = {
+    {0x04e5b9c0U, 0x71000d3fU}, /* Read helper: four ring entries are free. */
+    {0x04e57ae4U, 0xb9406bbbU}, /* Decrypt: AES index is stack argument 2. */
+    {0x04e57aecU, 0x79402417U}, /* Decrypt: command counter at +0x12. */
+    {0x04e57cf4U, 0x97ff4cf1U}, /* Decrypt: its own call to queue copy. */
+    {0x04e2b168U, 0x1140098cU}, /* AES descriptor: keys start at 0x2000. */
+    {0x04e2b0dcU, 0x530c10cbU}, /* Queue copy: engine. */
+    {0x04e2b0ecU, 0x0b0a14aaU}, /* Queue copy: 32 bytes per key slot. */
+    {0x04e2b114U, 0x94000145U}, /* Queue copy: call to the ring writer. */
+    {0x04e566e4U, 0x79404409U}, /* Set tag: entry. */
+    {0x04e566e8U, 0x8b234828U}, /* Set tag: ring index. */
+    {0x04e56700U, 0xb8296904U}, /* Set tag: store. */
+};
+_Static_assert(sizeof(fpkg_key_stock) / sizeof(fpkg_key_stock[0]) ==
+                   FPKG_BOOTSTRAP_GUARDS + FPKG_KEY_RECORD_MARK -
+                       FPKG_KEY_RECORD_QUEUE - 1,
+               "every spare checked record compares a stock word");
+
+/* Records of the install run that are only compared. */
+static int fpkg_key_record_is_check(uint32_t index) {
+    return index < FPKG_BOOTSTRAP_GUARDS ||
+           (index >= FPKG_BOOTSTRAP_CAVES_END &&
+            index < FPKG_BOOTSTRAP_COUNT && index != FPKG_KEY_RECORD_QUEUE &&
+            index != FPKG_KEY_RECORD_MARK);
+}
+
 enum fpkg_key_pass {
     /* Write the image, then the queue and mark hooks. If the queue hook is in
      * place, the worker only compares the image. */
@@ -1220,7 +1248,6 @@ static void fpkg_key_records(const struct fpkg_context *ctx,
                              struct fpkg_bootstrap_record *records) {
     const uint32_t queue_hook = ctx->images.key_queue_hook;
     const uint32_t mark_hook = ctx->images.key_mark_hook;
-    const struct fpkg_bootstrap_record precheck = patch[0];
     const struct fpkg_bootstrap_record dispatch = patch[FPKG_RECORD_DISPATCH];
     const struct fpkg_bootstrap_record helper = patch[FPKG_RECORD_RUNTIME_EXIT];
 
@@ -1242,10 +1269,16 @@ static void fpkg_key_records(const struct fpkg_context *ctx,
         };
         return;
     }
-    /* Unused checked records repeat the stock precheck word, unused cave
-     * records the first image word. */
-    for (uint32_t i = 0; i < FPKG_BOOTSTRAP_RECORD_COUNT; i++)
-        records[i] = precheck;
+    for (uint32_t i = 0;
+         i < sizeof(fpkg_key_stock) / sizeof(fpkg_key_stock[0]); i++) {
+        const uint32_t record = i < FPKG_BOOTSTRAP_GUARDS ? i
+            : FPKG_KEY_RECORD_QUEUE + 1U + i - FPKG_BOOTSTRAP_GUARDS;
+        records[record] = (struct fpkg_bootstrap_record) {
+            fpkg_key_stock[i].address, fpkg_key_stock[i].word,
+            fpkg_key_stock[i].word,
+        };
+    }
+    /* Unused cave records repeat the first image word. */
     for (uint32_t i = 0;
          i < FPKG_BOOTSTRAP_CAVES_END - FPKG_BOOTSTRAP_GUARDS; i++) {
         const uint32_t word = i < FPKG_KEY_HOOK_WORDS ? i : 0;
@@ -1294,8 +1327,8 @@ static int fpkg_key_unconnected(int result,
     /* The normal install has just checked every other word that can differ, so
      * then something else is changing live A53 words. */
     if (stopped->status == FPKG_BOOTSTRAP_STATUS_MISMATCH)
-        return stopped->index == FPKG_KEY_RECORD_BASE_LOW ||
-               stopped->index == FPKG_KEY_RECORD_BASE_HIGH;
+        return fpkg_key_record_is_check(stopped->index) &&
+               (!stopped->verified || stopped->index < FPKG_KEY_RECORD_QUEUE);
     return !stopped->verified || stopped->index < FPKG_KEY_RECORD_QUEUE ||
            (stopped->index == FPKG_KEY_RECORD_QUEUE &&
             stopped->status != FPKG_BOOTSTRAP_STATUS_READBACK);
@@ -1314,11 +1347,13 @@ static int fpkg_install_key_hook(const struct fpkg_context *ctx,
         fpkg_key_records(ctx, patch, pass, records);
         const int result = ctx->transport->run_bootstrap(
             ctx->transport->context, records, FPKG_BOOTSTRAP_RECORD_COUNT,
-            &stopped);
+            &stopped, present ? ctx->transport->has_time_present
+                              : ctx->transport->has_time);
         if (result == FPKG_PATCH_SUCCESS)
             continue;
         fpkg_log_stop(ctx, "A53 key hook run stopped", records, &stopped);
-        if (present && result == FPKG_PATCH_FAILURE)
+        if (present && (result == FPKG_PATCH_FAILURE ||
+                        result == FPKG_PATCH_NO_REPLY))
             return FPKG_PATCH_FAILURE;
         if (!present && fpkg_key_unconnected(result, &stopped)) {
             fpkg_logf(ctx, "[!] A53 key hook not installed: encrypted FPKGs stay off; the normal FPKG patch is in place");
@@ -1379,10 +1414,10 @@ static int fpkg_install_bootstrap(const struct fpkg_context *ctx,
         fpkg_logf(ctx, "[!] A53 bootstrap record count changed");
         return FPKG_PATCH_FAILURE;
     }
-    if (fpkg_has_key_hook(ctx->profile)) {
+    if (ctx->key_hook) {
         struct fpkg_bootstrap_result stopped = {0};
         const int installed = ctx->transport->run_bootstrap(
-            ctx->transport->context, records, count, &stopped);
+            ctx->transport->context, records, count, &stopped, NULL);
         if (installed == FPKG_PATCH_SUCCESS)
             return fpkg_install_key_hook(ctx, records, 0);
         /* The plan wants the stock word at dispatch_va. If only that differs,
@@ -1395,7 +1430,7 @@ static int fpkg_install_bootstrap(const struct fpkg_context *ctx,
         if (stopped.status || stopped.restored)
             fpkg_criticalf(ctx, "[!] CRITICAL FPKG install error: worker check failed (status %u, record %u, verified %u/%u); reboot is required",
                            stopped.status, stopped.index, stopped.verified, count);
-        return installed;
+        return installed == FPKG_PATCH_NO_REPLY ? FPKG_PATCH_FAILURE : installed;
     }
     int result = ctx->transport->install_bootstrap(ctx->transport->context,
                                                     records, count);
@@ -1438,6 +1473,7 @@ int fpkg_patch_run_target(const struct fpkg_patch_transport *transport,
     struct fpkg_context ctx = {
         .transport = transport,
         .profile = profile,
+        .key_hook = fpkg_has_key_hook(firmware, target),
     };
     if (transport->install_bootstrap &&
         action != FPKG_PATCH_INSTALL &&

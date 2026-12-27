@@ -79,6 +79,8 @@ static pthread_mutex_t g_fpkg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_patch_installed;
 /* Whether the last install also verified the key hook for encrypted FPKGs. */
 static int g_key_hook_verified;
+/* Whether this console should have that key hook. */
+static int g_key_hook_supported;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
@@ -90,6 +92,7 @@ struct fpkg_resume_mount {
     uint64_t original;
     uint64_t shadow;
     uint64_t worker_context;
+    int encrypted;
 };
 
 /* A verified patch can survive a rejected PREPARE. Authorizing native sleep
@@ -115,6 +118,7 @@ struct power_monitor_state {
     int security_flag_restore_pending;
     int no_retained_mounts;
     unsigned deferred_resume_polls;
+    uint64_t resume_seen_ms; /* When ShellCore's last resume request was seen. */
     int ready_refused;
     unsigned refused_ready_polls;
 };
@@ -124,6 +128,45 @@ static struct power_monitor_state g_power_monitor = {
 };
 
 static int fpkg_manager_suspend(void);
+
+/* Both ends of an interval are read after the wake, so it does not matter
+ * whether this clock runs during sleep. Zero if it cannot be read. */
+static uint64_t monotonic_ms(void)
+{
+    struct timespec now;
+    if(clock_gettime(CLOCK_MONOTONIC, &now))
+        return 0;
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+/* ShellCore resumes no app at all if a resume request is not answered in time.
+ * The install at load has nobody waiting for it. */
+static int resume_has_time(uint32_t ms)
+{
+    if(g_power_monitor.resume_requested != FPKG_RESUME_REQUEST)
+        return 1;
+    uint64_t now = monotonic_ms(), seen = g_power_monitor.resume_seen_ms;
+    return seen && now >= seen &&
+           now - seen + ms <= FPKG_RESUME_TIMEOUT_US / 1000U;
+}
+
+/* With an encrypted FPKG mounted across the sleep, a missing key hook makes the
+ * kernel side refuse readiness, and then no app resumes. A late finish is no
+ * worse, so there is no limit. The same goes for mounts of unknown kind. */
+static int key_hook_has_time(uint32_t ms)
+{
+    const struct power_monitor_state *monitor = &g_power_monitor;
+    int encrypted = !monitor->no_retained_mounts && !monitor->resume_mount_count;
+    for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
+        encrypted |= monitor->resume_mounts[i].encrypted;
+    return encrypted || resume_has_time(ms);
+}
+
+/* Giving up here turns all FPKGs off, so any mounted one denies the resume. */
+static int key_hook_check_has_time(uint32_t ms)
+{
+    return !g_power_monitor.no_retained_mounts || resume_has_time(ms);
+}
 
 static int install_stage_failed(const char *stage, int result)
 {
@@ -215,6 +258,13 @@ static void clear_resume_shadow_state(struct power_monitor_state *monitor)
     monitor->early_resume_armed = 0;
 }
 
+enum {
+    RESUME_CONTEXT_INVALID = -1,
+    RESUME_CONTEXT_NATIVE,
+    RESUME_CONTEXT_PLAINTEXT,
+    RESUME_CONTEXT_ENCRYPTED,
+};
+
 /* Native encrypted FPKG mounts use the same callback. Only kstuff's own handle
  * pairs, plaintext or keyed, need a shadow; leave the other callback arguments
  * untouched. */
@@ -227,10 +277,15 @@ static int synthetic_resume_context(const struct fpkg_firmware_profile *profile,
        read_early_u64(context + 0x20, &pfs) || (pfs >> 48) != 0xffff ||
        profile->pfs_cmac_offset != profile->pfs_xts_offset + sizeof(handles[0]) ||
        read_early_kernel(pfs + profile->pfs_xts_offset, handles, sizeof(handles)))
-        return -1;
+        return RESUME_CONTEXT_INVALID;
     int synthetic_xts = kstuff_fpkg_xts_handle_is_synthetic(handles[0]);
     int synthetic_cmac = handles[1] == KSTUFF_FPKG_CMAC_HANDLE;
-    return synthetic_xts == synthetic_cmac ? synthetic_xts : -1;
+    if(synthetic_xts != synthetic_cmac)
+        return RESUME_CONTEXT_INVALID;
+    if(!synthetic_xts)
+        return RESUME_CONTEXT_NATIVE;
+    return kstuff_fpkg_keyed_entry(handles[0]) >= 0
+         ? RESUME_CONTEXT_ENCRYPTED : RESUME_CONTEXT_PLAINTEXT;
 }
 
 static int collect_resume_args(const struct fpkg_firmware_profile *profile,
@@ -268,9 +323,9 @@ static int collect_resume_args(const struct fpkg_firmware_profile *profile,
             {
                 uint64_t arg = record[7];
                 int synthetic = synthetic_resume_context(profile, arg);
-                if(synthetic < 0)
+                if(synthetic == RESUME_CONTEXT_INVALID)
                     return -1;
-                if(synthetic)
+                if(synthetic != RESUME_CONTEXT_NATIVE)
                 {
                     unsigned i = 0;
                     while(i < monitor->resume_mount_count &&
@@ -291,6 +346,7 @@ static int collect_resume_args(const struct fpkg_firmware_profile *profile,
                         struct fpkg_resume_mount *mount = &monitor->resume_mounts[i];
                         mount->phase3_slot = entry + 0x38;
                         mount->original = arg;
+                        mount->encrypted = synthetic == RESUME_CONTEXT_ENCRYPTED;
                         monitor->resume_mount_count++;
                     }
                 }
@@ -608,10 +664,13 @@ static int install_msgbuf(uint32_t firmware)
     }
     if(a53_transport_initialize(&options))
         return install_stage_failed("initialize MSGBUF A53 transport", -1);
+    g_key_hook_supported = fpkg_has_key_hook(firmware, target);
     a53_transport_make_fpkg(&transport, 1, firmware);
     transport.quiet_mode = 1;
     if(fpkg_msgbuf_enable(&transport, firmware, target))
         return install_stage_failed("enable MSGBUF backend", -1);
+    transport.has_time = key_hook_has_time;
+    transport.has_time_present = key_hook_check_has_time;
     return fpkg_patch_run_target(&transport, firmware, target,
                                 FPKG_PATCH_INSTALL, 1);
 }
@@ -822,8 +881,7 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
         }
         else if(!g_patch_installed)
             notify("FPKG patch installation failed. FPKG is disabled.");
-        else if((kernel_get_fw_version() & 0xffff0000U) == FPKG_KEY_HOOK_FIRMWARE &&
-                !g_key_hook_verified)
+        else if(g_key_hook_supported && !g_key_hook_verified)
         {
             klog_printf("kstuff-ng: fpkg: FPKG patch installed without encrypted FPKG support.\n");
             notify("FPKG patch installed, but encrypted FPKGs will not work.");
@@ -1177,6 +1235,9 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         monitor->deferred_resume_polls = 0;
         return;
     }
+    /* A deferred request keeps the time it was first seen. */
+    if(request == FPKG_RESUME_REQUEST && !monitor->deferred_resume_polls)
+        monitor->resume_seen_ms = monotonic_ms();
     if(request == FPKG_RESUME_REQUEST && !working)
     {
         /* Give OnResume a bounded grace window to publish WORKING or

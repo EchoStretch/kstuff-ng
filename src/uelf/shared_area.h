@@ -194,7 +194,7 @@ struct kstuff_fpkg_keyed_slot
 
 struct kstuff_fpkg_keyed
 {
-    /* kdata base, published by kstuff on retail 14.00 only; 0 keeps encrypted packages native. */
+    /* kdata base, published by kstuff on the retail kernels in fpkg-keytab.h only; 0 keeps encrypted packages native. */
     uint64_t kdata;
     /* The A53 key hook was verified by the install behind the current fpkg_a53_patch_ready. */
     uint64_t ready;

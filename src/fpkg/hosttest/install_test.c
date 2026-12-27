@@ -1,6 +1,8 @@
 /* Host test: runs the installer against a simulated worker that follows
  * fpkg_bootstrap_worker.S record by record. Run: make test-fpkg-install
- * With "plans", prints the records of each run of a first install on 14.00. */
+ * With "plans" and a firmware such as 1440, prints the records of each run of a
+ * first install and of a second one that finds the hook in place.
+ * msgbuf_test.c runs the same tests over the real backend. */
 #include "../fpkg_patch.c"
 
 #include <inttypes.h>
@@ -36,11 +38,30 @@ enum fault {
     BAD_COUNTS,     /* The worker ran, but its counters are not the full ones. */
     PREFLIGHT_STOP, /* Stops at a record before anything is written. */
     WRITE_STOP,     /* Stops at a record before writing it. */
+    LATE_MISMATCH,  /* A checked record changes after the first check. */
     BAD_READBACK,   /* Another value is read after a record was written. */
     FAULTS,
 };
 
+enum start {
+    FRESH,     /* As after a boot or a wake that reloaded the A53. */
+    INSTALLED, /* The normal patch only. */
+    QUEUED,    /* The mark hook is missing. */
+    KEYED,     /* Everything is still there. */
+    STARTS,
+};
+
+/* What the backend's own steps leave in the A53. For msgbuf_test.c. */
+struct loader {
+    int ready;
+    uint64_t l2[16];
+    uint8_t table[0x290];
+};
+
 struct sim {
+    enum start start;
+    int present; /* The first run found the hook in place. */
+    struct loader loader;
     uint32_t va[WORDS_MAX], value[WORDS_MAX];
     unsigned words, runs, writes, run_writes[RUNS_MAX];
     enum fault fault;
@@ -127,6 +148,7 @@ static void sim_worker(struct sim *sim,
     writing = 1;
     for (index = 0; index < COUNT;) {
         if (FAULT_AT(WRITE_STOP)) FINISH(10);
+        if (!is_cave(index) && FAULT_AT(LATE_MISMATCH)) FINISH(3);
         uint32_t *at = word(sim, records[index].address);
         if (*at != records[index].replacement) {
             if (!is_cave(index) && *at != records[index].expected) FINISH(3);
@@ -153,9 +175,9 @@ finish:
     };
 }
 
-static int sim_run(void *context, const struct fpkg_bootstrap_record *records,
-                   uint32_t count, struct fpkg_bootstrap_result *stopped) {
-    struct sim *sim = context;
+static void check_plan(struct sim *sim,
+                       const struct fpkg_bootstrap_record *records,
+                       uint32_t count, struct fpkg_bootstrap_result *stopped) {
     CHECK(count == COUNT && stopped && !stopped->status && !stopped->restored);
     CHECK(++sim->runs < RUNS_MAX);
     for (unsigned i = 0; i < COUNT; i++) {
@@ -168,6 +190,19 @@ static int sim_run(void *context, const struct fpkg_bootstrap_record *records,
             printf("%u %08" PRIx64 " %08x %08x\n", sim->runs, va,
                    records[i].expected, records[i].replacement);
     }
+}
+
+/* The transport's answers about the time left. NULL if nobody waits. */
+static int (*g_has_time)(uint32_t ms), (*g_has_time_present)(uint32_t ms);
+
+static int sim_run(void *context, const struct fpkg_bootstrap_record *records,
+                   uint32_t count, struct fpkg_bootstrap_result *stopped,
+                   int (*has_time)(uint32_t ms)) {
+    struct sim *sim = context;
+    check_plan(sim, records, count, stopped);
+    /* The normal install is never cut short. */
+    CHECK(has_time == (sim->runs == 1 ? NULL :
+                       sim->present ? g_has_time_present : g_has_time));
     const enum fault fault =
         sim->runs == sim->fault_run ? sim->fault : NO_FAULT;
     if (fault == NOT_STARTED || fault == LOST_REQUEST) {
@@ -177,6 +212,8 @@ static int sim_run(void *context, const struct fpkg_bootstrap_record *records,
     }
     struct fpkg_bootstrap_result result;
     sim_worker(sim, records, &result);
+    if (sim->runs == 1)
+        sim->present = result.status == 3;
     if (sim->runs == sim->foreign_run)
         put(sim, sim->foreign_va, sim->foreign_value);
     if (fault == LOST_REPLY) {
@@ -203,7 +240,7 @@ static int sim_run(void *context, const struct fpkg_bootstrap_record *records,
 static int no_install(void *context, const struct fpkg_bootstrap_record *records,
                       uint32_t count) {
     (void)context; (void)records; (void)count;
-    CHECK(!"14.00 must report where a run stopped");
+    CHECK(!"firmware with a key hook must report where a run stopped");
     return FPKG_PATCH_FAILURE;
 }
 
@@ -219,25 +256,24 @@ static void sim_critical(void *context, const char *message) {
     sim_log(context, message);
 }
 
+static uint32_t g_firmware;
+static int (*g_run)(void *, const struct fpkg_bootstrap_record *, uint32_t,
+                    struct fpkg_bootstrap_result *, int (*)(uint32_t)) = sim_run;
+
 static int install(struct sim *sim) {
     const struct fpkg_patch_transport transport = {
         .context = sim, .install_bootstrap = no_install,
-        .run_bootstrap = sim_run, .log = sim_log, .critical = sim_critical,
+        .run_bootstrap = g_run, .log = sim_log, .critical = sim_critical,
+        .has_time = g_has_time, .has_time_present = g_has_time_present,
         .quiet_mode = 1,
     };
     sim->runs = sim->writes = sim->soft_lines = sim->criticals = 0;
     memset(sim->run_writes, 0, sizeof(sim->run_writes));
-    return fpkg_patch_run_target(&transport, 0x14000000U, FPKG_TARGET_RETAIL,
+    return fpkg_patch_run_target(&transport, g_firmware, FPKG_TARGET_RETAIL,
                                  FPKG_PATCH_INSTALL, 1);
 }
 
-enum start {
-    FRESH,     /* As after a boot or a wake that reloaded the A53. */
-    INSTALLED, /* The normal patch only. */
-    QUEUED,    /* The mark hook is missing. */
-    KEYED,     /* Everything is still there. */
-    STARTS,
-};
+enum { STOCK_WORDS = sizeof(fpkg_key_stock) / sizeof(fpkg_key_stock[0]) };
 
 /* The words both caves and all sites hold, from the installer's own images. */
 static struct fpkg_context g_patch;
@@ -246,6 +282,7 @@ static void start_sim(struct sim *sim, enum start start) {
     const struct fpkg_profile *p = g_patch.profile;
     const int hooked = start != FRESH;
     memset(sim, 0, sizeof(*sim));
+    sim->start = start;
     for (uint32_t i = 0; i < FPKG_RUNTIME_SIZE / 4U; i++)
         put(sim, (uint32_t)p->runtime_cave_va + i * 4U,
             hooked ? g_patch.images.runtime[i] : 0x5a000000U + i);
@@ -269,6 +306,8 @@ static void start_sim(struct sim *sim, enum start start) {
             start >= QUEUED ? fpkg_key_hook_image[i] : 0xa5000000U + i);
     put(sim, BASE_VA, 0x10000000U);
     put(sim, BASE_VA + 4, 0x00010000U);
+    for (unsigned i = 0; i < STOCK_WORDS; i++)
+        put(sim, fpkg_key_stock[i].address, fpkg_key_stock[i].word);
 }
 
 static void check_keyed(struct sim *sim) {
@@ -379,7 +418,8 @@ static void test_failure_in_every_run(void) {
                             fault == PREFLIGHT_STOP ||
                             (fault == WRITE_STOP &&
                              record <= FPKG_KEY_RECORD_QUEUE) ||
-                            (fault == BAD_READBACK &&
+                            ((fault == LATE_MISMATCH ||
+                              fault == BAD_READBACK) &&
                              record < FPKG_KEY_RECORD_QUEUE);
                         CHECK(result == (clean ? FPKG_PATCH_SUCCESS
                                                : FPKG_PATCH_REBOOT_REQUIRED));
@@ -416,6 +456,25 @@ static void test_wrong_buffer_address(void) {
     sim.fault = NOT_RESTORED;
     sim.fault_run = 2;
     CHECK(install(&sim) == FPKG_PATCH_REBOOT_REQUIRED && sim.criticals == 1);
+}
+
+/* An A53 whose code is not the one the hook was written for keeps the normal
+ * patch and gets no part of the key hook. */
+static void test_unknown_stock_code(void) {
+    CHECK(STOCK_WORDS == 11);
+    for (unsigned i = 0; i < STOCK_WORDS; i++)
+        for (unsigned bit = 0; bit < 32; bit++) {
+            struct sim sim;
+            snprintf(g_case, sizeof(g_case), "%08x stock word %u bit %u",
+                     g_firmware, i, bit);
+            start_sim(&sim, bit & 1 ? FRESH : INSTALLED);
+            *word(&sim, fpkg_key_stock[i].address) ^= 1U << bit;
+            CHECK(install(&sim) == FPKG_PATCH_SUCCESS);
+            CHECK(sim.runs == 2 && sim.run_writes[2] == 0);
+            CHECK(sim.soft_lines == 1 && sim.criticals == 0);
+            *word(&sim, fpkg_key_stock[i].address) ^= 1U << bit;
+            check_plain(&sim);
+        }
 }
 
 /* Every word of the patch, changed by someone else at every point. */
@@ -474,20 +533,62 @@ static void test_foreign_words(void) {
     CHECK(sim.writes == 0 && sim.criticals == 1);
 }
 
-int main(int argc, char **argv) {
-    g_patch.profile = fpkg_find_profile(0x14000000U, FPKG_TARGET_RETAIL);
+static const uint32_t g_supported[] = {
+    0x14000000U, 0x14100000U, 0x14200000U, 0x14220000U,
+    0x14230000U, 0x14400000U, 0x14420000U,
+};
+enum { SUPPORTED = sizeof(g_supported) / sizeof(g_supported[0]) };
+
+static int always(uint32_t ms) { (void)ms; return 1; }
+static int always_present(uint32_t ms) { return always(ms); }
+
+/* No other firmware, and no kit, may get the key hook. */
+static void test_supported_firmware(void) {
+    for (size_t i = 0;
+         i < sizeof(fpkg_target_profiles) / sizeof(fpkg_target_profiles[0]);
+         i++) {
+        const struct fpkg_target_profile *entry = &fpkg_target_profiles[i];
+        int wanted = 0;
+        for (unsigned j = 0; j < SUPPORTED; j++)
+            wanted |= entry->firmware == g_supported[j];
+        snprintf(g_case, sizeof(g_case), "firmware %08x", entry->firmware);
+        CHECK(fpkg_has_key_hook(entry->firmware, FPKG_TARGET_RETAIL) == wanted);
+        CHECK(!fpkg_has_key_hook(entry->firmware, FPKG_TARGET_TESTKIT));
+        CHECK(!fpkg_has_key_hook(entry->firmware, FPKG_TARGET_DEVKIT));
+        CHECK(!fpkg_has_key_hook(entry->firmware, FPKG_TARGET_ANY));
+    }
+}
+
+static void use_firmware(uint32_t firmware) {
+    memset(&g_patch, 0, sizeof(g_patch));
+    g_firmware = firmware;
+    g_patch.profile = fpkg_find_profile(firmware, FPKG_TARGET_RETAIL);
+    g_patch.key_hook = 1;
     CHECK(g_patch.profile && !fpkg_build_images(&g_patch));
-    if (argc == 2 && !strcmp(argv[1], "plans")) {
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "plans")) {
         struct sim sim;
+        use_firmware((uint32_t)strtoul(argv[2], NULL, 16) << 16);
         start_sim(&sim, FRESH);
         sim.print = 1;
-        return install(&sim) != FPKG_PATCH_SUCCESS_KEYED;
+        return install(&sim) != FPKG_PATCH_SUCCESS_KEYED ||
+               install(&sim) != FPKG_PATCH_SUCCESS_KEYED;
     }
-    test_encodings();
-    test_clean_installs();
-    test_failure_in_every_run();
-    test_wrong_buffer_address();
-    test_foreign_words();
+    test_supported_firmware();
+    g_has_time = always;
+    g_has_time_present = always_present;
+    for (unsigned i = 0; i < SUPPORTED; i++) {
+        use_firmware(g_supported[i]);
+        printf("%x.%02x\n", g_firmware >> 24, g_firmware >> 16 & 0xff);
+        test_encodings();
+        test_clean_installs();
+        test_failure_in_every_run();
+        test_wrong_buffer_address();
+        test_unknown_stock_code();
+        test_foreign_words();
+    }
     printf("install_test: %lu checks passed\n", g_checks);
     return 0;
 }

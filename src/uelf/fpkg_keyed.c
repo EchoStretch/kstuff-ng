@@ -91,12 +91,13 @@ uint64_t fpkg_keyed_count(void)
 static uint64_t map_table(uint8_t** range)
 {
     const uint64_t kdata = __atomic_load_n(&shared_area.fpkg_keyed.kdata, __ATOMIC_ACQUIRE);
-    uint64_t buffer, bus, pa, limit;
+    uint64_t buffer, bus, ring_size, pa, limit;
     uint32_t pasid;
     if(!kdata
-    || copy_u64_from_kernel(&buffer, kdata + FPKG_KEYTAB_1400_BUFFER_VA)
-    || copy_u64_from_kernel(&bus, kdata + FPKG_KEYTAB_1400_BUFFER_BUS)
-    || copy_u32_from_kernel(&pasid, kdata + FPKG_KEYTAB_1400_PASID))
+    || copy_u64_from_kernel(&buffer, kdata + FPKG_KEYTAB_KDATA_BUFFER_VA)
+    || copy_u64_from_kernel(&bus, kdata + FPKG_KEYTAB_KDATA_BUFFER_BUS)
+    || copy_u64_from_kernel(&ring_size, kdata + FPKG_KEYTAB_KDATA_RING_SIZE)
+    || copy_u32_from_kernel(&pasid, kdata + FPKG_KEYTAB_KDATA_PASID))
         return FPKG_KEYTAB_FAIL_GLOBALS;
     uint64_t failure = 0;
     if((buffer >> 48) != 0xffff || (buffer & (KEYTAB_BUFFER_ALIGN - 1)))
@@ -105,6 +106,9 @@ static uint64_t map_table(uint8_t** range)
         failure |= FPKG_KEYTAB_FAIL_BUS;
     if(pasid != FPKG_KEYTAB_PASID)
         failure |= FPKG_KEYTAB_FAIL_PASID;
+    // A longer ring that is still idle is all zeros, so check_table() alone would take it for free space.
+    if(ring_size != KEYTAB_RANGE_OFFSET)
+        failure |= FPKG_KEYTAB_FAIL_RING_SIZE;
     if(failure)
         return failure;
     if(!virt2phys(buffer + KEYTAB_RANGE_OFFSET, &pa, &limit)
@@ -232,7 +236,7 @@ static void reap(void)
 
 int fpkg_keyed_supported(void)
 {
-    return FWVER == 0x1400
+    return FPKG_KEYTAB_FIRMWARE_SUPPORTED(FWVER)
         && __atomic_load_n(&shared_area.fpkg_keyed.kdata, __ATOMIC_ACQUIRE)
         && __atomic_load_n(&shared_area.fpkg_keyed.ready, __ATOMIC_ACQUIRE)
         && !__atomic_load_n(&shared_area.fpkg_keyed.refused, __ATOMIC_ACQUIRE)

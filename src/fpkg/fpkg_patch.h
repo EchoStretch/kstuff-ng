@@ -18,6 +18,9 @@ enum fpkg_patch_result {
     FPKG_PATCH_FAILURE = -1,
     /* A53 mutation or cross-core cache publication may be unconfirmed. */
     FPKG_PATCH_REBOOT_REQUIRED = -2,
+    /* From run_bootstrap: no worker was started, but the A53 left a request
+     * unanswered, so it may have hung. */
+    FPKG_PATCH_NO_REPLY = -3,
 };
 
 enum fpkg_target_type {
@@ -86,10 +89,18 @@ struct fpkg_patch_transport {
     int bootstrap_write_backend;
     /* The same for one run of any record plan. If the worker stopped, `result`
      * says where, and the caller reports it. FPKG_PATCH_FAILURE means that no
-     * worker was started. Required on firmware with a key hook. */
+     * worker was started. Required on firmware with a key hook.
+     * An optional run passes `has_time`: a backend that can take too long asks
+     * it before each long step, and gives up while nothing has changed. */
     int (*run_bootstrap)(void *context,
                          const struct fpkg_bootstrap_record *records,
-                         uint32_t count, struct fpkg_bootstrap_result *result);
+                         uint32_t count, struct fpkg_bootstrap_result *result,
+                         int (*has_time)(uint32_t ms));
+    /* Whether `ms` are left for optional work. NULL if nobody is waiting. */
+    int (*has_time)(uint32_t ms);
+    /* The same once the key hook was found in place. Then giving up leaves all
+     * FPKGs off, because the normal patch cannot be verified either. */
+    int (*has_time_present)(uint32_t ms);
 
     /* Optional cross-core instruction publication barrier. The supplied
      * word has already been written and read back; a transport may rewrite

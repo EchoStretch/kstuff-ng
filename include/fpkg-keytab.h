@@ -17,10 +17,18 @@
 /* The CMAC index that plaintext FPKGs already use: no integrity check. */
 #define FPKG_KEYTAB_CMAC_ID         0xfe
 
-/* Kernel data offsets of the buffer's globals on 14.00. */
-#define FPKG_KEYTAB_1400_BUFFER_VA  0x18b0ae0
-#define FPKG_KEYTAB_1400_BUFFER_BUS 0x18b0ae8
-#define FPKG_KEYTAB_1400_PASID      0x18b16d8
+/* Retail kernels whose key table layout is known. Listed one by one, because a
+ * wrong address on an unlisted 14.xx kernel would panic it. */
+#define FPKG_KEYTAB_FIRMWARE_SUPPORTED(fw) \
+    ((fw) == 0x1400 || (fw) == 0x1410 || (fw) == 0x1420 || (fw) == 0x1422 \
+     || (fw) == 0x1423 || (fw) == 0x1440 || (fw) == 0x1442)
+
+/* Kernel data offsets of the buffer's globals, the same on all of them. RING_SIZE
+ * is what the driver tells the A53 its rings use; the table starts behind it. */
+#define FPKG_KEYTAB_KDATA_BUFFER_VA  0x18b0ae0
+#define FPKG_KEYTAB_KDATA_BUFFER_BUS 0x18b0ae8
+#define FPKG_KEYTAB_KDATA_RING_SIZE  0x18b0af0
+#define FPKG_KEYTAB_KDATA_PASID      0x18b16d8
 
 /* The A53's copy of the buffer address: PASID, memory type and bus address. */
 #define FPKG_KEYTAB_A53_BASE_VA     0x04e28008

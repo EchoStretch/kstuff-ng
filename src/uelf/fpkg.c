@@ -2532,8 +2532,8 @@ enum {
     FPKG_P2_PFS_A53IO_CTX = 0x878,
     FPKG_P2_CTX_XTS_INDEX = 0x38,
     FPKG_P2_CTX_GC_LOCK = 0xc0,
-    /* kdata offset of the first "ppfs_gc" sx, the same in the live 14.00 data and 14.22; an id and a count follow each. */
-    FPKG_P2_1400_GC_LOCKS = 0x27afe10,
+    /* kdata offset of the first "ppfs_gc" sx on every kernel in fpkg-keytab.h; an id and a count follow each. */
+    FPKG_P2_GC_LOCKS = 0x27afe10,
     FPKG_P2_GC_LOCK_SIZE = 0x28,
     /* cleanup's first step swaps ctx+0x20 from the pfs to this. */
     FPKG_P2_CTX_CLOSING = 2,
@@ -2647,7 +2647,7 @@ static uint64_t fpkg_p2_plant_cleanup(const uint64_t* regs, uint64_t td)
 static uint64_t fpkg_p2_gc_lock(int i)
 {
     return __atomic_load_n(&shared_area.fpkg_keyed.kdata, __ATOMIC_ACQUIRE)
-         + FPKG_P2_1400_GC_LOCKS + i * FPKG_P2_GC_LOCK_SIZE;
+         + FPKG_P2_GC_LOCKS + i * FPKG_P2_GC_LOCK_SIZE;
 }
 
 int fpkg_p2_check_gc_locks(void)

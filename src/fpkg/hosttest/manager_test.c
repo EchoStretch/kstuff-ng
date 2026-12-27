@@ -29,12 +29,17 @@ static int g_worker_error;
 static int g_next_result, g_installs, g_critical, g_critical_next;
 static uint64_t g_state = SYSTEM_STATE_WORKING, g_state_after_install;
 static uint32_t g_firmware = 0x14000000U;
+static enum fpkg_target_type g_target = FPKG_TARGET_RETAIL;
 
 /* One suspended mount: its callback argument, PFS object and I/O worker. */
 static uint8_t g_mount[0x200], g_pfs[0x1000], g_worker[0x100];
 #define MOUNT_VA  0xffff800000001000ULL
 #define PFS_VA    0xffff800000100000ULL
 #define WORKER_VA 0xffff800000200000ULL
+/* The kernel's event lists, with the head where 14.00 has it. */
+static uint64_t g_events[0x40];
+#define EVENTS_VA 0xffff800010000000ULL
+#define EVENT_HEAD_OFFSET 0x2cea778ULL
 
 static uint64_t kernel_call(uint64_t magic, uint64_t command, uint64_t version,
                             uint64_t unused, uint64_t flags, uint64_t token,
@@ -90,9 +95,19 @@ void notify(const char *format, ...)
 static jmp_buf g_turn;
 static int g_monitoring;
 static unsigned g_turn_us;
+static uint64_t g_clock_us = 1000000;
+static int g_clock_error;
+int clock_gettime(clockid_t clock, struct timespec *now)
+{
+    CHECK(clock == CLOCK_MONOTONIC);
+    now->tv_sec = (time_t)(g_clock_us / 1000000);
+    now->tv_nsec = (long)(g_clock_us % 1000000 * 1000);
+    return g_clock_error;
+}
 int usleep(useconds_t us)
 {
     g_slept_us += us;
+    g_clock_us += us;
     if (g_monitoring && g_slept_us >= g_turn_us)
         longjmp(g_turn, 1);
     return 0;
@@ -102,7 +117,9 @@ void kstuff_krw_unlock(void) {}
 void load_stamp(const char *phase) { (void)phase; }
 int stat(const char *restrict path, struct stat *restrict st)
 {
-    (void)path; (void)st;
+    (void)st;
+    if (g_target == FPKG_TARGET_TESTKIT && strstr(path, "Deci5Ttyp"))
+        return 0;
     errno = ENOENT;
     return -1;
 }
@@ -136,7 +153,8 @@ int sceKernelClearEventFlag(kernel_event_flag_t flag, uint64_t mask)
     return 0;
 }
 
-const intptr_t KERNEL_ADDRESS_TEXT_BASE = 0, KERNEL_ADDRESS_DATA_BASE = 0;
+const intptr_t KERNEL_ADDRESS_TEXT_BASE = 0;
+const intptr_t KERNEL_ADDRESS_DATA_BASE = (intptr_t)(EVENTS_VA - EVENT_HEAD_OFFSET);
 const intptr_t KERNEL_ADDRESS_ALLPROC = 0, KERNEL_ADDRESS_SECURITY_FLAGS = 1;
 static uint32_t g_secflags = FPKG_SLEEP_SECURITY_FLAG;
 int kernel_get_secflags(uint32_t *flags) { *flags = g_secflags; return 0; }
@@ -149,7 +167,7 @@ int kernel_copyin(const void *data, intptr_t address, size_t size)
 
 int a53_transport_initialize(const struct a53_transport_options *options)
 {
-    return options->target == FPKG_TARGET_RETAIL ? 0 : -1;
+    return options->target == g_target ? 0 : -1;
 }
 void a53_transport_shutdown(void) {}
 void a53_transport_make_fpkg(struct fpkg_patch_transport *out, int fast_mode,
@@ -198,25 +216,33 @@ int fpkg_write_enable(struct fpkg_patch_transport *transport, uint32_t firmware,
 int fpkg_patch_firmware_supported(uint32_t firmware) { return firmware == g_firmware; }
 int fpkg_patch_target_supported(uint32_t firmware, enum fpkg_target_type target)
 {
-    return firmware == g_firmware && target == FPKG_TARGET_RETAIL;
+    return firmware == g_firmware && target == g_target;
 }
 const char *fpkg_patch_target_name(enum fpkg_target_type target)
 {
     (void)target;
     return "";
 }
+/* How long the normal install takes, and what the key hook run then asks for.
+ * If the hook is found in place, a skipped run leaves nothing verified. */
+static unsigned g_install_ms, g_key_hook_ms;
+static int g_hook_present;
 int fpkg_patch_run_target(const struct fpkg_patch_transport *transport,
                           uint32_t firmware, enum fpkg_target_type target,
                           enum fpkg_patch_action action, int idle)
 {
-    (void)transport;
-    CHECK(firmware == g_firmware && target == FPKG_TARGET_RETAIL);
+    CHECK(firmware == g_firmware && target == g_target);
     CHECK(action == FPKG_PATCH_INSTALL && idle);
     CHECK(g_ready == CLOSED); /* Withdrawn before the A53 is touched. */
     g_installs++;
     g_critical = g_critical_next;
     if (g_state_after_install)
         g_state = g_state_after_install;
+    g_clock_us += g_install_ms * 1000ULL;
+    if (g_next_result == FPKG_PATCH_SUCCESS_KEYED &&
+        !(g_hook_present ? transport->has_time_present
+                         : transport->has_time)(g_key_hook_ms))
+        return g_hook_present ? FPKG_PATCH_FAILURE : FPKG_PATCH_SUCCESS;
     return g_next_result;
 }
 
@@ -229,6 +255,8 @@ int kernel_copyout(intptr_t address, void *data, size_t size)
         memcpy(data, g_mount + (from - MOUNT_VA), size);
     else if (from >= WORKER_VA && from + size <= WORKER_VA + sizeof(g_worker))
         memcpy(data, g_worker + (from - WORKER_VA), size);
+    else if (from >= EVENTS_VA && from + size <= EVENTS_VA + sizeof(g_events))
+        memcpy(data, (uint8_t *)g_events + (from - EVENTS_VA), size);
     else
         return -1;
     return 0;
@@ -249,13 +277,36 @@ static void test_resume_contexts(void)
 {
     const uint32_t cmac = KSTUFF_FPKG_CMAC_HANDLE;
     const uint32_t first = KSTUFF_FPKG_KEYED_XTS_HANDLE_0;
-    CHECK(needs_shadow(KSTUFF_FPKG_PLAINTEXT_XTS_HANDLE, cmac) == 1);
-    CHECK(needs_shadow(first, cmac) == 1);
-    CHECK(needs_shadow(first - (FPKG_KEYTAB_ENTRIES - 1), cmac) == 1);
+    CHECK(needs_shadow(KSTUFF_FPKG_PLAINTEXT_XTS_HANDLE, cmac) ==
+          RESUME_CONTEXT_PLAINTEXT);
+    CHECK(needs_shadow(first, cmac) == RESUME_CONTEXT_ENCRYPTED);
+    CHECK(needs_shadow(first - (FPKG_KEYTAB_ENTRIES - 1), cmac) ==
+          RESUME_CONTEXT_ENCRYPTED);
     CHECK(needs_shadow(first - FPKG_KEYTAB_ENTRIES, cmac) == -1);
     CHECK(needs_shadow(first + 1, cmac) == -1);
     CHECK(needs_shadow(first, 0x123) == -1);
-    CHECK(needs_shadow(0x122, 0x123) == 0);
+    CHECK(needs_shadow(0x122, 0x123) == RESUME_CONTEXT_NATIVE);
+
+    /* Each collected mount keeps its kind for the wake. */
+    const struct fpkg_firmware_profile *profile = fpkg_firmware_profile_for(0x1400);
+    const char *const phase = "system_resume_phase3";
+    CHECK(profile->event_head - profile->data_base == EVENT_HEAD_OFFSET);
+    enum { LIST = 1, ENTRY = 0x10, NAME = 0x20 }; /* Indices of 8 bytes. */
+    g_events[0] = EVENTS_VA + LIST * 8;
+    g_events[LIST] = EVENTS_VA + NAME * 8;
+    g_events[LIST + 8] = EVENTS_VA + ENTRY * 8;
+    g_events[ENTRY + 6] = profile->phase3_callback - profile->text_base;
+    g_events[ENTRY + 7] = MOUNT_VA;
+    memcpy(&g_events[NAME], phase, strlen(phase) + 1);
+    for (int encrypted = 0; encrypted < 2; encrypted++) {
+        struct power_monitor_state monitor = {0};
+        (void)needs_shadow(encrypted ? first : KSTUFF_FPKG_PLAINTEXT_XTS_HANDLE, cmac);
+        CHECK(!collect_resume_args(profile, phase, profile->phase3_callback,
+                                   &monitor, 0));
+        CHECK(monitor.resume_mount_count == 1 &&
+              monitor.resume_mounts[0].original == MOUNT_VA &&
+              monitor.resume_mounts[0].encrypted == encrypted);
+    }
 }
 
 /* One install from any earlier state; returns what restore_fpkg_ready does. */
@@ -310,10 +361,19 @@ static void test_popups(void)
     CHECK(run(FPKG_PATCH_SUCCESS_KEYED, 0) == 0 && popup("installed successfully"));
     CHECK(run(FPKG_PATCH_SUCCESS, 0) == 0 && popup("encrypted FPKGs will not work"));
     CHECK(run(FPKG_PATCH_FAILURE, 0) == -1 && popup("installation failed"));
-    /* Firmware without a key hook keeps its message. */
-    g_firmware = 0x14100000U;
+    /* The same on the other install route. */
+    g_firmware = 0x14220000U;
+    CHECK(run(FPKG_PATCH_SUCCESS, 0) == 0 && popup("encrypted FPKGs will not work"));
+    CHECK(run(FPKG_PATCH_SUCCESS_KEYED, 0) == 0 && popup("installed successfully"));
+    /* Firmware and kits without a key hook keep their message. */
+    g_firmware = 0x13600000U;
     CHECK(run(FPKG_PATCH_SUCCESS, 0) == 0 && popup("installed successfully"));
     CHECK(g_ready == PLAIN);
+    g_firmware = 0x14230000U;
+    g_target = FPKG_TARGET_TESTKIT;
+    CHECK(run(FPKG_PATCH_SUCCESS, 0) == 0 && popup("installed successfully"));
+    CHECK(g_ready == PLAIN);
+    g_target = FPKG_TARGET_RETAIL;
     g_firmware = 0x14000000U;
 }
 
@@ -479,6 +539,102 @@ static void test_no_retry(void)
     CHECK(g_ready == CLOSED);
 }
 
+/* ShellCore waits 60 s for a wake. The app swap wait takes 10 s of them here,
+ * and the key hook run asks for 32 s. */
+static void test_time_limit(void)
+{
+    enum { SWAP_MS = SETTLE_BLIND_POLLS * 100, IN_TIME = 60000 - SWAP_MS - 32000 };
+    const uint32_t firmware = g_firmware;
+    g_firmware = 0x14220000U;
+    g_key_hook_ms = 32000;
+
+    /* Nobody waits for the install at load. */
+    g_install_ms = 200000;
+    start_monitor();
+    CHECK(g_ready == KEYED);
+
+    /* A wake with the time it needs, then with 1 ms too little. */
+    for (unsigned late = 0; late < 2; late++) {
+        g_install_ms = IN_TIME + late;
+        CHECK(gate_request(FPKG_SUSPEND_PREPARE, 200) == FPKG_RESUME_READY);
+        g_state = 300;
+        monitor_for(500);
+        g_clock_us += 3600000000ULL;
+        g_state = SYSTEM_STATE_WORKING;
+        monitor_for(5000);
+        CHECK(g_ready == CLOSED);
+        /* Apps resume either way, and ordinary FPKGs work. */
+        CHECK(gate_request(FPKG_RESUME_REQUEST, WAKE_MS) == FPKG_RESUME_READY);
+        CHECK(g_ready == (late ? PLAIN : KEYED) && g_patch_installed);
+        CHECK(popup(late ? "encrypted FPKGs will not work"
+                         : "installed successfully"));
+    }
+
+    /* ShellCore's time also runs while the request has to wait for the console
+     * to be awake. */
+    for (unsigned late = 0; late < 2; late++) {
+        g_install_ms = IN_TIME - 3000 + late;
+        CHECK(gate_request(FPKG_SUSPEND_PREPARE, 200) == FPKG_RESUME_READY);
+        g_state = 300;
+        g_gate = FPKG_RESUME_REQUEST;
+        monitor_for(3000);
+        CHECK(g_gate == FPKG_RESUME_REQUEST);
+        g_state = SYSTEM_STATE_WORKING;
+        monitor_for(WAKE_MS);
+        CHECK(g_gate & FPKG_RESUME_READY);
+        g_gate = FPKG_RESUME_IDLE;
+        CHECK(g_ready == (late ? PLAIN : KEYED));
+    }
+
+    /* A clock that cannot be read leaves no time. */
+    g_install_ms = 0;
+    CHECK(gate_request(FPKG_SUSPEND_PREPARE, 200) == FPKG_RESUME_READY);
+    g_clock_error = -1;
+    CHECK(gate_request(FPKG_RESUME_REQUEST, WAKE_MS) == FPKG_RESUME_READY);
+    CHECK(g_ready == PLAIN);
+    g_clock_error = 0;
+
+    /* Late, with an FPKG mounted across the sleep. The run is skipped only if
+     * the apps can resume without it. */
+    static const struct { int encrypted, present, ready; } mounts[] = {
+        {0, 0, PLAIN}, {1, 0, KEYED}, {0, 1, KEYED}, {1, 1, KEYED},
+    };
+    for (unsigned i = 0; i < 4; i++) {
+        g_install_ms = 0;
+        g_hook_present = 0;
+        start_monitor();
+        sleep_and_wake();
+        g_monitor->resume_mounts[0].encrypted = mounts[i].encrypted;
+        g_hook_present = mounts[i].present;
+        g_install_ms = 60000;
+        CHECK(gate_request(FPKG_RESUME_REQUEST, WAKE_MS) == FPKG_RESUME_READY);
+        CHECK(g_ready == mounts[i].ready && g_workers == 1);
+    }
+    /* The kind of the mounts was never read. */
+    g_install_ms = 0;
+    g_hook_present = 0;
+    start_monitor();
+    sleep_and_wake();
+    clear_resume_shadow_state(g_monitor);
+    g_install_ms = 60000;
+    CHECK(gate_request(FPKG_RESUME_REQUEST, WAKE_MS) == FPKG_RESUME_READY);
+    CHECK(g_ready == KEYED);
+    /* A hook in place and nothing mounted: apps resume, FPKGs wait. */
+    for (unsigned late = 0; late < 2; late++) {
+        g_install_ms = 0;
+        g_hook_present = 0;
+        start_monitor();
+        CHECK(gate_request(FPKG_SUSPEND_PREPARE, 200) == FPKG_RESUME_READY);
+        g_hook_present = 1;
+        g_install_ms = IN_TIME + late;
+        CHECK(gate_request(FPKG_RESUME_REQUEST, WAKE_MS) == FPKG_RESUME_READY);
+        CHECK(g_ready == (late ? CLOSED : KEYED));
+    }
+    g_hook_present = 0;
+    g_install_ms = g_key_hook_ms = 0;
+    g_firmware = firmware;
+}
+
 static void test_no_sleep(void)
 {
     start_monitor();
@@ -536,6 +692,7 @@ int main(void)
     test_refused_on_wake();
     test_refused_then_sleep();
     test_no_retry();
+    test_time_limit();
     test_no_sleep();
     g_fpkg_reboot_required = 0;
     g_state = SYSTEM_STATE_WORKING;

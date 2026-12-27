@@ -37,6 +37,7 @@ void fpkg_p2_syscall_exit(uint64_t flags);
 int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode, uint64_t arg0, uint64_t arg1,
                                    uint64_t arg2, uint64_t arg3, uint64_t* result);
 int try_schedule_fpkg_resume_worker(uint64_t* regs, const uint64_t* args, uint32_t nr);
+int fpkg_keyed_supported(void);
 
 extern char fwver[], syscall_after[], sceSblServiceMailbox[];
 extern char sceSblServiceMailbox_lr_verifyImage[], fpkg_pfs_verify_image_no_key_success[];
@@ -46,6 +47,16 @@ extern char fpkg_pfs_get_xts_return[], fpkg_pfs_get_cmac_return[];
 #define CHECK(x) do { if(!(x)) { fprintf(stderr, "%s:%d: [%s] %s\n", __FILE__, __LINE__, g_case, #x); abort(); } } while(0)
 static const char* g_case = "";
 static int g_verbose;
+static uint32_t firmware(void) { return (uint32_t)(uintptr_t)fwver; }
+/* Spelled out here, so that a version cannot join or leave the shipped list unnoticed. */
+static int has_key_table(void)
+{
+    static const uint16_t versions[] = { 0x1400, 0x1410, 0x1420, 0x1422, 0x1423, 0x1440, 0x1442 };
+    for(size_t i = 0; i < sizeof(versions) / sizeof(*versions); i++)
+        if(versions[i] == firmware())
+            return 1;
+    return 0;
+}
 
 /* ---- memory: kdata and a heap, in 4 KiB pages of DMEM ---- */
 #define KDATA 0xffffffff80ef0000ull
@@ -132,7 +143,9 @@ static void unused_service(void) { CHECK(!"unexpected call"); }
 #define UNUSED(name) __typeof__(unused_service) name __attribute__((alias("unused_service")))
 UNUSED(claim_fake_key); UNUSED(release_claimed_fake_key); UNUSED(restore_claimed_fake_key);
 UNUSED(register_fake_key); UNUSED(unregister_fake_key); UNUSED(pfs_derive_fake_keys);
-UNUSED(pfs_hmac_virtual_fpu_held); UNUSED(pfs_xts_virtual_fpu_held); UNUSED(start_syscall_with_dbgregs);
+UNUSED(pfs_hmac_virtual_fpu_held); UNUSED(pfs_xts_virtual_fpu_held);
+/* Below 14.00 kstuff hooks the mount with debug registers, which the model does not have. */
+void start_syscall_with_dbgregs(uint64_t* regs, const uint64_t* dbgregs) { CHECK(regs && dbgregs && firmware() < 0x1400); }
 int get_fake_key(int key_id, uint8_t key[32]) { (void)key_id; (void)key; return 0; }
 
 /* ---- threads and traps ---- */
@@ -544,7 +557,7 @@ static uint32_t clear_key(struct mount* m)
     {
         uint64_t regs[NREGS] = {[RBP] = rbp, [R14] = xts, [R15] = cmac, [RBX] = 77};
         hooked_ret(regs, slot);
-        const struct fpkg_firmware_profile* abi = fpkg_firmware_profile_for((uint32_t)(uintptr_t)fwver);
+        const struct fpkg_firmware_profile* abi = fpkg_firmware_profile_for(firmware());
         if(regs[RIP] == missing + abi->clear_resume_delta)
             result = regs[RBX];
         else
@@ -762,16 +775,17 @@ static void boot(const char* name)
     }
     U64(SBL_LOCK + SX_WORD) = U64(KMS_LOCK + SX_WORD) = 1;
     set_ids(0x70, 0x200 - 0x70, 1);
-    U64(KDATA + FPKG_KEYTAB_1400_BUFFER_VA) = A53IO_BUFFER;
-    U64(KDATA + FPKG_KEYTAB_1400_BUFFER_BUS) = FPKG_KEYTAB_A53_BASE_LOW;
-    U64(KDATA + FPKG_KEYTAB_1400_PASID) = FPKG_KEYTAB_PASID;
+    U64(KDATA + FPKG_KEYTAB_KDATA_BUFFER_VA) = A53IO_BUFFER;
+    U64(KDATA + FPKG_KEYTAB_KDATA_BUFFER_BUS) = FPKG_KEYTAB_A53_BASE_LOW;
+    U64(KDATA + FPKG_KEYTAB_KDATA_RING_SIZE) = 0x199c0;
+    U64(KDATA + FPKG_KEYTAB_KDATA_PASID) = FPKG_KEYTAB_PASID;
     /* The ring and the driver's header around the table are in use. */
     memset(at(A53IO_BUFFER), 0x5a, 0x199c0);
     memset(at(A53IO_BUFFER + 0x1a000), 0x5a, 0x2000);
     /* What core_main publishes. */
     shared_area.gp_probe.lock = SBL_LOCK;
     shared_area.gp_probe.idx_lock = KMS_LOCK;
-    if((uint32_t)(uintptr_t)fwver == 0x1400)
+    if(has_key_table())
         shared_area.fpkg_keyed.kdata = KDATA;
 }
 
@@ -1061,21 +1075,22 @@ static void test_unsupported(void)
     check_stock_path(&g_native, "ready without the key hook");
     CHECK(g_preads - preads == without);
 
-    for(int i = 0; i < 7; i++)
+    for(int i = 0; i < 9; i++)
     {
-        static const uint32_t offsets[] = { FPKG_KEYTAB_1400_BUFFER_VA, FPKG_KEYTAB_1400_BUFFER_VA, FPKG_KEYTAB_1400_BUFFER_BUS,
-                                            FPKG_KEYTAB_1400_PASID };
-        static const uint64_t values[] = { 0, A53IO_BUFFER + 0x1000, 0x10004000, 2 };
+        /* The last two are a 27th ring that nobody has used yet, and a kernel whose globals sit elsewhere. */
+        static const uint32_t offsets[] = { FPKG_KEYTAB_KDATA_BUFFER_VA, FPKG_KEYTAB_KDATA_BUFFER_VA, FPKG_KEYTAB_KDATA_BUFFER_BUS,
+                                            FPKG_KEYTAB_KDATA_PASID, FPKG_KEYTAB_KDATA_RING_SIZE, FPKG_KEYTAB_KDATA_RING_SIZE };
+        static const uint64_t values[] = { 0, A53IO_BUFFER + 0x1000, 0x10004000, 2, 0x19dc0, 0 };
         static const uint32_t bytes[] = { 0x199c0, 0x19a00 + 5 * 64 + 17, 0x19fff };
         for(int late = 0; late < 2; late++)
         {
             boot("table check fails");
             if(late)
                 CHECK(!set_ready(KEYED_READY));
-            if(i < 4)
+            if(i < 6)
                 U64(KDATA + offsets[i]) = values[i];
             else
-                *(uint8_t*)at(A53IO_BUFFER + bytes[i - 4]) = 1;
+                *(uint8_t*)at(A53IO_BUFFER + bytes[i - 6]) = 1;
             /* Plaintext support must not suffer. */
             if(!late)
                 CHECK(!set_ready(KEYED_READY));
@@ -1090,10 +1105,10 @@ static void test_unsupported(void)
             CHECK(!shell_mount(0, &g_plain, &m));
             check_read(&m);
             shell_unmount(0, &m, 1);
-            if(i >= 4)
+            if(i >= 6)
             {
-                CHECK(*(uint8_t*)at(A53IO_BUFFER + bytes[i - 4]) == 1);
-                *(uint8_t*)at(A53IO_BUFFER + bytes[i - 4]) = 0;
+                CHECK(*(uint8_t*)at(A53IO_BUFFER + bytes[i - 6]) == 1);
+                *(uint8_t*)at(A53IO_BUFFER + bytes[i - 6]) = 0;
             }
             check_quiet();
         }
@@ -1141,7 +1156,7 @@ static int resume(uint64_t context, uint64_t* rip)
 
 static void test_rest_mode(void)
 {
-    const struct fpkg_firmware_profile* abi = fpkg_firmware_profile_for(0x1400);
+    const struct fpkg_firmware_profile* abi = fpkg_firmware_profile_for(firmware());
     const uint64_t entry = (uint64_t)sceSblServiceMailbox + abi->cleanup_resume - abi->mailbox;
     const struct package* packages[] = { &g_ds, &g_rr, &g_plain };
     struct mount m[3];
@@ -1159,9 +1174,9 @@ static void test_rest_mode(void)
     memset(table_entry(0), 0, 64);
     table_entry(1)[3] ^= 0x40;
     CHECK(set_ready(READY) == EBUSY && !shared_area.fpkg_a53_patch_ready && !shared_area.fpkg_keyed.ready);
-    U64(KDATA + FPKG_KEYTAB_1400_BUFFER_BUS) = 0x20000000;
+    U64(KDATA + FPKG_KEYTAB_KDATA_BUFFER_BUS) = 0x20000000;
     CHECK(set_ready(KEYED_READY) == EFAULT && !shared_area.fpkg_a53_patch_ready);
-    U64(KDATA + FPKG_KEYTAB_1400_BUFFER_BUS) = FPKG_KEYTAB_A53_BASE_LOW;
+    U64(KDATA + FPKG_KEYTAB_KDATA_BUFFER_BUS) = FPKG_KEYTAB_A53_BASE_LOW;
     U64(KMS_LOCK + SX_WORD) = g_threads[2].td;
     CHECK(set_ready(KEYED_READY) == EBUSY && !shared_area.fpkg_a53_patch_ready);
     U64(KMS_LOCK + SX_WORD) = 1;
@@ -1369,22 +1384,26 @@ static void test_real_package(const char* path)
     printf("ok: %s package %s\n", p.kind == KEYED ? "encrypted" : "plaintext", path);
 }
 
-/* Without the 14.00 table, everything but encrypted packages works as before. */
+/* A firmware outside the list leaves encrypted packages to stock, even with every other sign of support there. */
 static void test_other_firmware(void)
 {
-    const struct package* packages[] = { &g_plain, &g_native };
     struct mount m;
     boot("other firmware");
     CHECK(!set_ready(KEYED_READY) && shared_area.fpkg_a53_patch_ready && !shared_area.fpkg_keyed.ready);
     shared_area.fpkg_keyed.ready = 1;
+    shared_area.fpkg_keyed.refused = 0;
     shared_area.fpkg_keyed.kdata = KDATA;
+    /* A 14.xx without a firmware profile claims nothing at all, which would hide a wrong list. */
+    CHECK(!fpkg_keyed_supported());
+    /* Without kstuff's hooks a claimed package fails like a stock one; only the claim reads the CNT. */
+    int preads = g_preads;
     check_stock_path(&g_ds, "other firmware");
-    for(int i = 0; i < 2; i++)
-    {
-        CHECK(!shell_mount(0, packages[i], &m));
-        check_read(&m);
-        shell_unmount(0, &m, 1);
-    }
+    const int encrypted = g_preads - preads;
+    preads = g_preads;
+    CHECK(!shell_mount(0, &g_native, &m));
+    CHECK(g_preads - preads == encrypted);
+    check_read(&m);
+    shell_unmount(0, &m, 1);
     check_quiet();
 }
 
@@ -1404,10 +1423,10 @@ int main(int argc, char** argv)
     image[5] = 0x80;
     write_package(&g_native, image, PKG_SIZE, NATIVE);
 
-    if((uint32_t)(uintptr_t)fwver != 0x1400)
+    if(!has_key_table())
     {
         test_other_firmware();
-        puts("fpkg_mount_test: other firmware passed");
+        printf("fpkg_mount_test: %x keeps encrypted packages off\n", firmware());
         return 0;
     }
     test_mount_unmount();
@@ -1425,6 +1444,6 @@ int main(int argc, char** argv)
     test_malformed();
     for(int i = 2; i < argc; i++)
         test_real_package(argv[i]);
-    puts("fpkg_mount_test: all passed");
+    printf("fpkg_mount_test: %x all passed\n", firmware());
     return 0;
 }

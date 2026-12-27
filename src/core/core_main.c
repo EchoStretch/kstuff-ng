@@ -2308,8 +2308,8 @@ if (fwver < 0x1400) {
                             (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
             else
                 klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
-            // The key table's globals are known for the retail 14.00 kernel only; UELF checks their values before every use.
-            if(fwver == 0x1400 && get_kit_type() == KIT_RETAIL)
+            // The key table's globals are known for these retail kernels only; UELF checks their values before every use.
+            if(FPKG_KEYTAB_FIRMWARE_SUPPORTED(fwver) && get_kit_type() == KIT_RETAIL)
             {
                 uint64_t keyed_kdata = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_keyed.kdata);
                 uint64_t base = kdata_base;
