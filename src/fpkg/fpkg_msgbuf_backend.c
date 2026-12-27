@@ -347,16 +347,7 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
             }
             /* The gate write now goes through the cacheable 0x79800000 alias,
              * so the low-VA readback and the A53 dispatcher see the new entry
-             * without relying on a cache eviction read. */
-            {
-                uint8_t evict[16];
-                if (a53_transport_alias_read_1423(0x88100000ULL,
-                                                  0x88271140ULL, evict,
-                                                  sizeof(evict)) != 0) {
-                    klog_printf("kstuff-ng: fpkg: [!] alias-1423 cache eviction read failed\n");
-                    return FPKG_PATCH_REBOOT_REQUIRED;
-                }
-            }
+             * without a cache eviction read. */
             memset(gate, 0, sizeof(gate));
             if (a53_transport_alias_read_1423(0x11F2A0ULL, ALIAS_1423_LANDING,
                                               gate, sizeof(gate)) != 0)
