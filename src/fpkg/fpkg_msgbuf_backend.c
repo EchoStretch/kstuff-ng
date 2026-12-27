@@ -342,52 +342,82 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
     }
     klog_printf("kstuff-ng: fpkg: alias-1423 writable alias verified, race R-X L2[0x1C9]\n");
     {
-        int ok = 0;
-        for (unsigned attempt = 1; attempt <= 3 && !ok; attempt++) {
-            if (a53_transport_alias_race_1423(ALIAS_1423_T_EXEC,
-                                              (uint32_t)ALIAS_1423_EXEC_DESC) != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias race failed\n");
-                return FPKG_PATCH_REBOOT_REQUIRED;
-            }
-            if (alias_1423_read_u64(ALIAS_1423_L2_TABLE_VA + 0x1C9U * 8U,
-                                    &exec_desc) != 0)
-                break;
-            if (exec_desc == ALIAS_1423_EXEC_DESC)
-                ok = 1;
-            else
-                klog_printf("kstuff-ng: fpkg: alias-1423 exec race retry %u readback 0x%llx\n",
-                            attempt, (unsigned long long)exec_desc);
-        }
-        if (!ok) {
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias race/readback failed: 0x%llx\n",
-                        (unsigned long long)exec_desc);
+        enum {
+            PTE_WINDOW_BASE = (int)(ALIAS_1423_L2_TABLE_VA + 0x1C8U * 8U),
+            PTE_WINDOW_END = 0x11F2B8,
+            PTE_WINDOW_SIZE = PTE_WINDOW_END - PTE_WINDOW_BASE,
+            PTE_EXEC_OFFSET = (int)(ALIAS_1423_L2_TABLE_VA + 0x1C9U * 8U) -
+                              PTE_WINDOW_BASE,
+            PTE_DISP_OFFSET = (int)(ALIAS_1423_L2_TABLE_VA +
+                                    ALIAS_1423_L2_DISP_IDX * 8U) -
+                               PTE_WINDOW_BASE,
+        };
+        _Static_assert(PTE_WINDOW_SIZE == 0x1C478,
+                       "alias-1423 merged PTE window size");
+        _Static_assert(PTE_EXEC_OFFSET + 8 <= PTE_WINDOW_SIZE &&
+                       PTE_DISP_OFFSET + 8 <= PTE_WINDOW_SIZE,
+                       "alias-1423 merged PTE fields");
+        _Static_assert(PTE_WINDOW_END <= ALIAS_1423_LANDING &&
+                       ALIAS_1423_LANDING - PTE_WINDOW_BASE <= 0x1b0000U,
+                       "alias-1423 merged PTE landing bounds");
+        uint8_t *window = malloc((size_t)PTE_WINDOW_SIZE);
+        if (!window) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 merged PTE buffer allocation failed\n");
             return FPKG_PATCH_REBOOT_REQUIRED;
         }
-    }
-    {
-        uint64_t disp_desc = 0;
-        int ok = 0;
-        for (unsigned attempt = 1; attempt <= 3 && !ok; attempt++) {
-            if (a53_transport_alias_race_1423(ALIAS_1423_T_L2_DISP,
-                                              (uint32_t)ALIAS_1423_L2_DISP_DESC) != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias race failed\n");
-                return FPKG_PATCH_REBOOT_REQUIRED;
+        uint64_t merged_exec = 0, merged_disp = 0;
+        int exec_ok = 0, disp_ok = 0;
+        for (unsigned attempt = 1;
+             attempt <= 3 && !(exec_ok && disp_ok); attempt++) {
+            if (!exec_ok) {
+                if (a53_transport_alias_race_1423(
+                        ALIAS_1423_T_EXEC,
+                        (uint32_t)ALIAS_1423_EXEC_DESC) != 0) {
+                    klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias race failed\n");
+                    free(window);
+                    return FPKG_PATCH_REBOOT_REQUIRED;
+                }
             }
-            if (alias_1423_read_u64(ALIAS_1423_L2_TABLE_VA +
-                                    ALIAS_1423_L2_DISP_IDX * 8U,
-                                    &disp_desc) != 0)
+            if (!disp_ok) {
+                if (a53_transport_alias_race_1423(
+                        ALIAS_1423_T_L2_DISP,
+                        (uint32_t)ALIAS_1423_L2_DISP_DESC) != 0) {
+                    klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias race failed\n");
+                    free(window);
+                    return FPKG_PATCH_REBOOT_REQUIRED;
+                }
+            }
+            memset(window, 0, (size_t)PTE_WINDOW_SIZE);
+            if (a53_transport_alias_read_1423(
+                    (uint64_t)PTE_WINDOW_BASE,
+                    ALIAS_1423_LANDING, window,
+                    (uint32_t)PTE_WINDOW_SIZE) != 0)
                 break;
-            if (disp_desc == ALIAS_1423_L2_DISP_DESC)
-                ok = 1;
-            else
-                klog_printf("kstuff-ng: fpkg: alias-1423 dispatch alias race retry %u readback 0x%llx\n",
-                            attempt, (unsigned long long)disp_desc);
+            memcpy(&merged_exec, window + PTE_EXEC_OFFSET,
+                   sizeof(merged_exec));
+            memcpy(&merged_disp, window + PTE_DISP_OFFSET,
+                   sizeof(merged_disp));
+            exec_ok = merged_exec == ALIAS_1423_EXEC_DESC;
+            disp_ok = merged_disp == ALIAS_1423_L2_DISP_DESC;
+            if (!exec_ok)
+                klog_printf("kstuff-ng: fpkg: alias-1423 exec race retry %u merged readback 0x%llx\n",
+                            attempt, (unsigned long long)merged_exec);
+            if (!disp_ok)
+                klog_printf("kstuff-ng: fpkg: alias-1423 dispatch alias race retry %u merged readback 0x%llx\n",
+                            attempt, (unsigned long long)merged_disp);
         }
-        if (!ok) {
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias PTE readback 0x%llx\n",
-                        (unsigned long long)disp_desc);
+        free(window);
+        if (!exec_ok) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias merged readback failed: 0x%llx\n",
+                        (unsigned long long)merged_exec);
             return FPKG_PATCH_REBOOT_REQUIRED;
         }
+        if (!disp_ok) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias merged PTE readback: 0x%llx\n",
+                        (unsigned long long)merged_disp);
+            return FPKG_PATCH_REBOOT_REQUIRED;
+        }
+        klog_printf("kstuff-ng: fpkg: alias-1423 merged exec/dispatch PTE readback ok\n");
     }
     {
         uint32_t gate[6] = {0};
