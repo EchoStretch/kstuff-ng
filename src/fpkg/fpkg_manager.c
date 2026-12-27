@@ -7,6 +7,7 @@
 #include "fpkg_msgbuf_backend.h"
 #include "fpkg_write_backend.h"
 #include "fpkg_bootstrap_common.h"
+#include "fpkg_key_hook.h"
 #include "libkernel_getpid.h"
 
 #include <errno.h>
@@ -36,6 +37,12 @@
     ((FPKG_RESUME_NONAWAKE_GRACE_US / POWER_POLL_INTERVAL_US) > 0U \
          ? (FPKG_RESUME_NONAWAKE_GRACE_US / POWER_POLL_INTERVAL_US) : 1U)
 #define FPKG_GROUPED_WRITE_LIMIT 5U
+#define FPKG_READY_RETRY_INTERVAL_US 50000U
+#define FPKG_READY_RETRIES 40U
+#define FPKG_REFUSED_READY_POLLS 10U
+/* restore_fpkg_ready: the A53 patch is in place, but the kernel side refused
+ * readiness, which it does while an encrypted FPKG cannot be served. */
+#define FPKG_READY_REFUSED (-2)
 #define FPKG_RESUME_EVENT_ENTRY_LIMIT 1024U
 #define FPKG_SLEEP_SECURITY_FLAG 0x04U
 
@@ -70,6 +77,8 @@ __asm__(".text\n"
 
 static pthread_mutex_t g_fpkg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_patch_installed;
+/* Whether the last install also verified the key hook for encrypted FPKGs. */
+static int g_key_hook_verified;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
@@ -106,6 +115,8 @@ struct power_monitor_state {
     int security_flag_restore_pending;
     int no_retained_mounts;
     unsigned deferred_resume_polls;
+    int ready_refused;
+    unsigned refused_ready_polls;
 };
 
 static struct power_monitor_state g_power_monitor = {
@@ -137,11 +148,14 @@ static int resolve_fpkg_kekcall_target(void)
     return 0;
 }
 
+/* On failure, errno holds the kernel side's error. */
 static int publish_ready(int ready)
 {
     if(resolve_fpkg_kekcall_target())
         return -1;
     uint64_t ready_flags = ready ? KSTUFF_FPKG_READY_ENABLE : 0;
+    if(ready && g_key_hook_verified)
+        ready_flags |= KSTUFF_FPKG_READY_KEYED;
     return fpkg_kekcall(KSTUFF_FPKG_CONTROL_MAGIC,
                        KSTUFF_FPKG_CONTROL_PATCH_READY,
                        KSTUFF_FPKG_PROTOCOL_VERSION,
@@ -152,11 +166,12 @@ static int publish_ready(int ready)
          ? 0 : -1;
 }
 
-static int query_plaintext_fpkg_count(uint64_t *count)
+/* The retained mounts and the NO_SLEEP flag. */
+static int query_fpkg_mounts(uint64_t *active)
 {
     uint64_t result;
 
-    if(!count)
+    if(!active)
         return -1;
     if(resolve_fpkg_kekcall_target())
         return -1;
@@ -168,7 +183,15 @@ static int query_plaintext_fpkg_count(uint64_t *count)
                          KSTUFF_FPKG_CONTROL_KEKCALL);
     if(result == UINT64_MAX)
         return -1;
-    *count = result;
+    *active = result;
+    return 0;
+}
+
+static int query_retained_fpkg_count(uint64_t *count)
+{
+    if(query_fpkg_mounts(count))
+        return -1;
+    *count &= KSTUFF_FPKG_ACTIVE_COUNT_MASK;
     return 0;
 }
 
@@ -192,9 +215,10 @@ static void clear_resume_shadow_state(struct power_monitor_state *monitor)
     monitor->early_resume_armed = 0;
 }
 
-/* Native encrypted FPKG mounts use the same callback. Only synthetic FD/FC
- * handle pairs need a shadow; leave the other callback arguments untouched. */
-static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
+/* Native encrypted FPKG mounts use the same callback. Only kstuff's own handle
+ * pairs, plaintext or keyed, need a shadow; leave the other callback arguments
+ * untouched. */
+static int synthetic_resume_context(const struct fpkg_firmware_profile *profile,
                                      uint64_t context)
 {
     uint64_t pfs = 0;
@@ -204,8 +228,8 @@ static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
        profile->pfs_cmac_offset != profile->pfs_xts_offset + sizeof(handles[0]) ||
        read_early_kernel(pfs + profile->pfs_xts_offset, handles, sizeof(handles)))
         return -1;
-    int synthetic_xts = handles[0] == UINT32_MAX - 2U;
-    int synthetic_cmac = handles[1] == UINT32_MAX - 3U;
+    int synthetic_xts = kstuff_fpkg_xts_handle_is_synthetic(handles[0]);
+    int synthetic_cmac = handles[1] == KSTUFF_FPKG_CMAC_HANDLE;
     return synthetic_xts == synthetic_cmac ? synthetic_xts : -1;
 }
 
@@ -243,10 +267,10 @@ static int collect_resume_args(const struct fpkg_firmware_profile *profile,
             if(record[6] == callback)
             {
                 uint64_t arg = record[7];
-                int plaintext = plaintext_resume_context(profile, arg);
-                if(plaintext < 0)
+                int synthetic = synthetic_resume_context(profile, arg);
+                if(synthetic < 0)
                     return -1;
-                if(plaintext)
+                if(synthetic)
                 {
                     unsigned i = 0;
                     while(i < monitor->resume_mount_count &&
@@ -336,7 +360,7 @@ static int arm_resume_shadow(struct power_monitor_state *monitor, uint64_t count
         goto failed;
     if(monitor->resume_mount_count != count)
     {
-        klog_printf("kstuff-ng: fpkg-resume: plaintext callback/count mismatch contexts=%u pairs=%llu\n",
+        klog_printf("kstuff-ng: fpkg-resume: FPKG callback/count mismatch contexts=%u pairs=%llu\n",
                    monitor->resume_mount_count, (unsigned long long)count);
         goto failed;
     }
@@ -374,7 +398,7 @@ static int arm_resume_shadow(struct power_monitor_state *monitor, uint64_t count
             (read_early_u64(mount->phase4_slot, &observed) || observed != mount->original)))
             goto failed;
     }
-    if(query_plaintext_fpkg_count(&observed) || observed != count)
+    if(query_retained_fpkg_count(&observed) || observed != count)
         goto failed;
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
@@ -388,7 +412,7 @@ static int arm_resume_shadow(struct power_monitor_state *monitor, uint64_t count
             (read_early_u64(mount->phase4_slot, &observed) || observed != mount->shadow)))
             goto rollback;
     }
-    if(query_plaintext_fpkg_count(&observed) || observed != count)
+    if(query_retained_fpkg_count(&observed) || observed != count)
         goto rollback;
     monitor->early_resume_armed = 1;
     klog_printf("kstuff-ng: fpkg-resume: shadow contexts armed mounts=%u\n",
@@ -451,7 +475,7 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     if(!monitor->resume_mount_count)
         return 0;
     if(!profile || resolve_fpkg_kekcall_target() ||
-       query_plaintext_fpkg_count(&count) || count != monitor->resume_mount_count)
+       query_retained_fpkg_count(&count) || count != monitor->resume_mount_count)
         return -1;
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
@@ -481,6 +505,7 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
 
 static int prepare_suspend_contexts(struct power_monitor_state *monitor)
 {
+    static int no_sleep_logged;
     uint64_t count = 0;
     monitor->await_resume_request = 1;
     monitor->validation_required = 1;
@@ -488,16 +513,26 @@ static int prepare_suspend_contexts(struct power_monitor_state *monitor)
        monitor->early_resume_failed || fpkg_manager_suspend())
         return -1;
     monitor->gate_closed = 1;
-    if(query_plaintext_fpkg_count(&count))
+    if(query_fpkg_mounts(&count))
     {
-        klog_printf("kstuff-ng: fpkg-resume: cannot query plaintext mounts before sleep\n");
+        klog_printf("kstuff-ng: fpkg-resume: cannot query FPKG mounts before sleep\n");
+        return -1;
+    }
+    if(count & KSTUFF_FPKG_ACTIVE_NO_SLEEP)
+    {
+        if(!no_sleep_logged)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: [!] an encrypted FPKG failed to mount; rest mode is refused until reboot\n");
+            notify("An encrypted FPKG failed to mount. Rest mode is off until you reboot.");
+        }
+        no_sleep_logged = 1;
         return -1;
     }
     if(!count)
         return 0;
     if(count > KSTUFF_FPKG_RESUME_MAX_CONTEXTS)
     {
-        klog_printf("kstuff-ng: fpkg-resume: too many plaintext mounts count=%llu limit=%u\n",
+        klog_printf("kstuff-ng: fpkg-resume: too many FPKG mounts count=%llu limit=%u\n",
                    (unsigned long long)count, KSTUFF_FPKG_RESUME_MAX_CONTEXTS);
         return -1;
     }
@@ -692,6 +727,12 @@ static int run_install_locked(void)
     result = install_patch();
     a53_transport_shutdown();
     kstuff_krw_unlock();
+    g_key_hook_verified = result == FPKG_PATCH_SUCCESS_KEYED;
+    if(g_key_hook_verified)
+    {
+        klog_printf("kstuff-ng: fpkg: A53 key hook for encrypted FPKGs verified\n");
+        result = FPKG_PATCH_SUCCESS;
+    }
     /* A transport may report an uncertain A53 state while returning a
      * generic failure. Never schedule another install after that. */
     if(result != FPKG_PATCH_SUCCESS && fpkg_has_critical_notification())
@@ -762,12 +803,31 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
     /* Retained mounts own synthetic key pairs. Never reset their lifetime
      * counter while publishing readiness after a sleep cycle. */
     ready_publish_failed = publish_ready(g_patch_installed);
+    /* With an encrypted FPKG mounted, the kernel side needs a lock that is held
+     * for a moment now and then. Without the key hook, EBUSY is final. */
+    for(unsigned i = 0; ready_publish_failed && errno == EBUSY &&
+                        g_key_hook_verified && i < FPKG_READY_RETRIES; ++i)
+    {
+        usleep(FPKG_READY_RETRY_INTERVAL_US);
+        ready_publish_failed = publish_ready(g_patch_installed);
+    }
     if(ready_publish_failed)
         g_patch_installed = 0;
     if(!reuse_verified_patch || !g_patch_installed)
     {
-        if(!g_patch_installed)
+        if(ready_publish_failed && !result && !state_changed)
+        {
+            klog_printf("kstuff-ng: fpkg: [!] FPKG patch installed, but readiness was refused\n");
+            notify("FPKG patch installed, but kstuff refused to enable it. FPKG is disabled.");
+        }
+        else if(!g_patch_installed)
             notify("FPKG patch installation failed. FPKG is disabled.");
+        else if((kernel_get_fw_version() & 0xffff0000U) == FPKG_KEY_HOOK_FIRMWARE &&
+                !g_key_hook_verified)
+        {
+            klog_printf("kstuff-ng: fpkg: FPKG patch installed without encrypted FPKG support.\n");
+            notify("FPKG patch installed, but encrypted FPKGs will not work.");
+        }
         else
         {
             unsigned cycle, lane;
@@ -790,9 +850,36 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
      * WORKING edge. Unconfirmed writes latch reboot in run_install_locked. */
     if(state_changed)
         return 1;
-    if(ready_publish_failed)
-        return -1;
+    if(ready_publish_failed && result == 0)
+        return FPKG_READY_REFUSED;
     return result == 0 ? 0 : -1;
+}
+
+/* The patch needs no reinstall, so this only repeats the readiness request. It
+ * succeeds once the last encrypted FPKG is gone. The next wake or gate request
+ * validates everything again and ends it. */
+static void retry_refused_readiness(struct power_monitor_state *monitor)
+{
+    uint64_t pattern = 0;
+    if(!monitor->ready_refused || monitor->await_resume_request ||
+       monitor->resume_requested || monitor->early_resume_failed ||
+       ++monitor->refused_ready_polls < FPKG_REFUSED_READY_POLLS)
+        return;
+    monitor->refused_ready_polls = 0;
+    if(sceKernelPollEventFlag(monitor->event_flag, EVENT_FLAG_ALL_BITS,
+                              EVENT_FLAG_WAITMODE_OR, &pattern) < 0 ||
+       !system_state_allows_fpkg(system_state(pattern)))
+        return;
+    pthread_mutex_lock(&g_fpkg_mutex);
+    int ready = publish_ready(1) == 0;
+    g_patch_installed = ready;
+    pthread_mutex_unlock(&g_fpkg_mutex);
+    if(!ready)
+        return;
+    monitor->ready_refused = 0;
+    monitor->gate_closed = 0;
+    monitor->patch_reuse = FPKG_PATCH_REUSE_VERIFIED;
+    klog_printf("kstuff-ng: fpkg: readiness accepted; FPKG is available again\n");
 }
 
 static int fpkg_manager_suspend(void)
@@ -932,6 +1019,7 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
     int reuse = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED &&
                 !monitor->early_resume_failed && !monitor->resume_mount_count;
     monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+    monitor->ready_refused = 0;
     klog_printf("kstuff-ng: fpkg-resume: %s\n",
                 reuse ? "preparation rejected; reusing verified FPKG patch"
                       : "manager: validation begin");
@@ -1176,7 +1264,7 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
     monitor->await_resume_request = 0;
     uint64_t count = 0;
-    if(query_plaintext_fpkg_count(&count))
+    if(query_retained_fpkg_count(&count))
     {
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         monitor->await_resume_request = 1;
@@ -1288,13 +1376,15 @@ static void *power_monitor_main(void *arg)
             {
                 int result = fpkg_manager_resume(monitor);
                 int worker_restore_failed = 0;
-                if(result == 0)
+                /* Unmounting waits for these workers, so wake them even if
+                 * readiness was refused. They start no reads by themselves. */
+                if(result == 0 || result == FPKG_READY_REFUSED)
                 {
                     kstuff_krw_lock();
                     worker_restore_failed = resume_original_fpkg_workers(monitor);
                     kstuff_krw_unlock();
                 }
-                if(result == 0 && worker_restore_failed)
+                if(worker_restore_failed)
                 {
                     klog_printf("kstuff-ng: fpkg-resume: original FPKG worker restore failed\n");
                     (void)fpkg_manager_suspend();
@@ -1315,11 +1405,15 @@ static void *power_monitor_main(void *arg)
                      * sleep/resume cycle. */
                     monitor->validation_required = 0;
                     monitor->gate_closed = 1;
+                    monitor->ready_refused = result == FPKG_READY_REFUSED;
+                    monitor->refused_ready_polls = 0;
                     /* Without an FPKG mount, other apps can still resume safely. */
                     complete_resume_gate_request(monitor, monitor->no_retained_mounts);
                 }
             }
         }
+        else
+            retry_refused_readiness(monitor);
         usleep(POWER_POLL_INTERVAL_US);
     }
     return NULL;

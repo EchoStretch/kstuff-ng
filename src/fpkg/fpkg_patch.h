@@ -12,6 +12,8 @@ enum fpkg_patch_action {
 };
 
 enum fpkg_patch_result {
+    /* Success, and the key hook for encrypted FPKGs was verified as well. */
+    FPKG_PATCH_SUCCESS_KEYED = 1,
     FPKG_PATCH_SUCCESS = 0,
     FPKG_PATCH_FAILURE = -1,
     /* A53 mutation or cross-core cache publication may be unconfirmed. */
@@ -30,6 +32,11 @@ struct fpkg_bootstrap_record {
     uint64_t address; /* Fixed IO-regime VA, translated by the A53 worker. */
     uint32_t expected;
     uint32_t replacement;
+};
+
+struct fpkg_bootstrap_result {
+    uint32_t status, index, verified;
+    uint32_t restored, publications;
 };
 
 enum fpkg_publish_phase {
@@ -77,6 +84,12 @@ struct fpkg_patch_transport {
                              const struct fpkg_bootstrap_record *records,
                              uint32_t count);
     int bootstrap_write_backend;
+    /* The same for one run of any record plan. If the worker stopped, `result`
+     * says where, and the caller reports it. FPKG_PATCH_FAILURE means that no
+     * worker was started. Required on firmware with a key hook. */
+    int (*run_bootstrap)(void *context,
+                         const struct fpkg_bootstrap_record *records,
+                         uint32_t count, struct fpkg_bootstrap_result *result);
 
     /* Optional cross-core instruction publication barrier. The supplied
      * word has already been written and read back; a transport may rewrite

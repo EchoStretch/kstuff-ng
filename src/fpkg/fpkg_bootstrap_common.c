@@ -18,7 +18,10 @@ void fpkg_bootstrap_reset_success(void) {
     g_success_lane = 0;
 }
 
+/* The key hook runs the worker again. Keep the attempt that installed the patch. */
 void fpkg_bootstrap_record_success(unsigned cycle, unsigned lane) {
+    if (g_success_cycle)
+        return;
     g_success_cycle = cycle;
     g_success_lane = lane;
 }

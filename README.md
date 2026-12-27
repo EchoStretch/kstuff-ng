@@ -82,6 +82,7 @@ The **unified build declares firmware support from 1.00 to 14.42** in a single `
 | **Console types** | Retail, DevKit, and TestKit paths are present. |
 | **Retail 1.05, 1.10, 1.11, 1.13** | The current source disables the FPKG/resume manager on these versions because their retail ShellCore hook sites are absent. Core firmware recognition alone does not imply FPKG availability. |
 | **14.xx** | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Selected automatically at runtime by the single unified `kstuff.elf` payload. 14.00 and 14.10 have had the most testing. |
+| **Encrypted PS5 FPKGs** | Retail 14.00 only, for packages built with the default all-zero passcode. Other packages and firmware versions are unaffected. |
 
 <details>
 <summary><strong>Developer note: 14.xx FPKG tables</strong></summary>

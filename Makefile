@@ -59,7 +59,7 @@ $(BUILD_CONFIG): FORCE
 		"$(PS5_PAYLOAD_SDK)" "$(KSTUFF_OBS)" "$(KSTUFF_KLOGK)" "$(KSTUFF_P3_FILE_LOG)" "$(KSTUFF_FSELF_P3_DENY)" "$(KSTUFF_FSELF_P3_NOXO)" "$(KSTUFF_RIK_PROBE)" "$(KSTUFF_DIAG_SKIP_SHELLCORE)" "$(KSTUFF_DIAG_SLOW)" "$(FPKG_RESUME_TIMEOUT_US)" "$(KSTUFF_ALIAS_RACE_COPY_SIZE)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
  
-SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
+SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*' -not -path 'src/fpkg/hosttest/*')
 
 OBJS := $(SRC:.c=.o)
 OBJS += src/core/end_shim.o
@@ -73,6 +73,8 @@ FPKG_WRITE_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_WRITE_OBJ := $(FPKG_BUILD)/fpkg_write_embed.o
 FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
 FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
+FPKG_KEY_HOOK_IMAGE := $(FPKG_BUILD)/fpkg_key_hook.bin
+FPKG_KEY_HOOK_OBJ := $(FPKG_BUILD)/fpkg_key_hook_embed.o
 
 YASM   ?= yasm
 NASM   ?= nasm
@@ -96,8 +98,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) Makefile
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(FPKG_KEY_HOOK_OBJ) $(LDLIBS) -Wl,-s
 
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -163,6 +165,38 @@ $(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_
 	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_write_blob_start -Wl,-Ttext,0 -nostdlib -o $(FPKG_BUILD)/fpkg_alias_worker.elf $(FPKG_BUILD)/fpkg_alias_worker.o
 	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
 	@test $$(wc -c < $@) -eq 952
+
+$(FPKG_KEY_HOOK_OBJ): src/fpkg/fpkg_key_hook_embed.S $(FPKG_KEY_HOOK_IMAGE) $(BUILD_CONFIG) | $(FPKG_BUILD)
+	$(CC) $(CPPFLAGS) -DFPKG_KEY_HOOK_BIN='"$(FPKG_KEY_HOOK_IMAGE)"' -c $< -o $@
+
+# Linked at the address it is installed to: it branches to stock A53 code.
+$(FPKG_KEY_HOOK_IMAGE): src/fpkg/fpkg_key_hook.S src/fpkg/fpkg_key_hook.h include/fpkg-keytab.h | $(FPKG_BUILD)
+	$(FPKG_A53_CC) --target=aarch64-none-elf -Iinclude -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_key_hook_start -Wl,-Ttext,0x04e5dd08 -nostdlib -o $(FPKG_BUILD)/fpkg_key_hook.elf $(FPKG_BUILD)/fpkg_key_hook.o
+	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_key_hook.elf $@
+	@test $$(wc -c < $@) -eq 200
+
+FPKG_INSTALL_TEST := $(FPKG_BUILD)/fpkg_install_test
+FPKG_MANAGER_TEST := $(FPKG_BUILD)/fpkg_manager_test
+FPKG_MSGBUF_TEST := $(FPKG_BUILD)/fpkg_msgbuf_test
+
+$(FPKG_INSTALL_TEST): src/fpkg/hosttest/install_test.c src/fpkg/fpkg_key_hook_embed.S $(FPKG_KEY_HOOK_IMAGE) $(wildcard src/fpkg/fpkg_*.[ch]) $(wildcard src/fpkg/*.inc) $(wildcard include/fpkg-*.h)
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -DFPKG_KEY_HOOK_BIN='"$(FPKG_KEY_HOOK_IMAGE)"' \
+	  -Iinclude -Isrc/fpkg -o $@ src/fpkg/hosttest/install_test.c src/fpkg/fpkg_key_hook_embed.S
+
+$(FPKG_MANAGER_TEST) $(FPKG_MSGBUF_TEST): $(FPKG_BUILD)/fpkg_%_test: src/fpkg/hosttest/%_test.c $(wildcard src/fpkg/hosttest/ps5/*.h) $(wildcard src/fpkg/*.[ch]) $(wildcard src/fpkg/*.inc) $(wildcard include/*.h) | $(FPKG_BUILD)
+	$(HOSTCC) -std=gnu11 -Wall -Werror -O1 -g -ffunction-sections -fdata-sections -Wl,--gc-sections -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) \
+	  -Isrc/fpkg/hosttest -Iinclude -Isrc/core -Isrc/fpkg -o $@ $< src/fpkg/fpkg_bootstrap_common.c
+
+# The emulation needs python3 with unicorn and cryptography, and A53 dumps.
+.PHONY: test-fpkg-install test-fpkg-key-hook
+test-fpkg-install: $(FPKG_INSTALL_TEST) $(FPKG_MANAGER_TEST) $(FPKG_MSGBUF_TEST)
+	./$(FPKG_INSTALL_TEST)
+	./$(FPKG_MANAGER_TEST)
+	./$(FPKG_MSGBUF_TEST)
+
+test-fpkg-key-hook: $(FPKG_INSTALL_TEST) $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
+	python3 -B src/fpkg/hosttest/test_key_hook.py $(FPKG_BUILD)
 
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules
@@ -255,9 +289,38 @@ $(ISAL_LIB): $(ISAL_OBJS)
 src/uelf/crt.o: src/uelf/crt.asm
 	$(YASM) src/uelf/crt.asm -f elf64 -o $@
 
+FPKG_KEY_TEST := $(FPKG_BUILD)/fpkg_key_test
+
+$(FPKG_KEY_TEST): src/uelf/hosttest/fpkg_key_test.c src/uelf/fpkg_key.c src/uelf/fpkg_key.h src/uelf/sha256.c src/uelf/sha256.h src/uelf/fpu.h $(ISAL_LIB) | $(FPKG_BUILD)
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $(ISA_L)/include \
+	  -Wl,--wrap=isal_sha256_ctx_submit_single -o $@ src/uelf/hosttest/fpkg_key_test.c src/uelf/sha256.c $(ISAL_LIB)
+
+.PHONY: test-fpkg-key
+test-fpkg-key: $(FPKG_KEY_TEST)
+	./$(FPKG_KEY_TEST)
+
+# Mounts packages through the real hook and UELF code on the host.  The kernel
+# symbols keep their 14.00 addresses; FPKG_TEST_PACKAGES adds real packages.
+FPKG_MOUNT_TEST := $(FPKG_BUILD)/fpkg_mount_test
+FPKG_MOUNT_TEST_SRC := src/uelf/fpkg.c src/uelf/fpkg_keyed.c src/uelf/fpkg_key.c src/uelf/fpkg_resume_worker.c src/uelf/sha256.c
+FPKG_MOUNT_TEST_DEFS := -Iinclude -DKSTUFF_OBS=0 -DKSTUFF_KLOGK=1
+FPKG_TEST_PACKAGES ?=
+
+$(FPKG_MOUNT_TEST)-%: src/uelf/hosttest/fpkg_mount_test.c $(FPKG_MOUNT_TEST_SRC) $(wildcard src/uelf/*.h) $(wildcard include/*.h) src/core/offsets/14_00.h $(ISAL_LIB) | $(FPKG_BUILD)
+	sed -n 's/^DEF(\([A-Za-z0-9_]*\), \(-\{0,1\}0x[0-9a-f]*\)).*/PROVIDE_HIDDEN(\1 = 0xffffffff80ef0000 + (\2));/p' src/core/offsets/14_00.h > $@.ld
+	$(HOSTCC) -r -O2 -g $(UELF_ARCH) $(FPKG_MOUNT_TEST_DEFS) -iquote $(MODULE) -isystem $(BSD_HDRS) -isystem $(ISA_L)/include \
+	  -nostdinc -nostdlib -mgeneral-regs-only -fno-stack-protector -fPIC -ffreestanding -Wall -Werror $(FPKG_MOUNT_TEST_SRC) -o $@.o
+	$(HOSTCC) -std=gnu11 -D_GNU_SOURCE -O1 -g -Wall -Werror $(FPKG_MOUNT_TEST_DEFS) -Isrc/uelf -fPIC -no-pie -o $@ \
+	  src/uelf/hosttest/fpkg_mount_test.c $@.o $(ISAL_LIB) $@.ld -Wl,--defsym=fwver=$*
+
+.PHONY: test-fpkg-mount
+test-fpkg-mount: $(FPKG_MOUNT_TEST)-0x1400 $(FPKG_MOUNT_TEST)-0x1422 src/core/shellcore_hooks/fpkg_mount.bin
+	./$(FPKG_MOUNT_TEST)-0x1400 src/core/shellcore_hooks/fpkg_mount.bin $(FPKG_TEST_PACKAGES)
+	./$(FPKG_MOUNT_TEST)-0x1422 src/core/shellcore_hooks/fpkg_mount.bin
+
 src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
                include/structs.h \
-               include/fpkg-control.h include/fpkg-resume.h \
+               include/fpkg-control.h include/fpkg-keytab.h include/fpkg-resume.h \
                include/fpkg-firmware-profile.h include/fpkg-firmware-policy.h \
                src/uelf/crt.o $(BEARSSL_LIB) $(ISAL_LIB) $(BUILD_CONFIG)
 	$(HOSTCC) -Wl,-Bsymbolic -Wl,-gc-sections -ffunction-sections -fdata-sections \
