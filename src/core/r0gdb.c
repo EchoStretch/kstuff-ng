@@ -266,6 +266,13 @@ static int find_current_tss_cpu(void)
     return -1;
 }
 
+// Write only the IST slots: the scheduler updates rsp0 on every switch, and putting back a stale one corrupts another thread's kernel stack.
+static void write_tss_ists(uint64_t tss, const char* utss)
+{
+    copyin(tss+0x34, utss+0x34, 16); // IST3, IST4
+    copyin(tss+0x4c, utss+0x4c, 8);  // IST6
+}
+
 static int r0gdb_setup(void)
 {
     if(init_run)
@@ -311,7 +318,7 @@ static int r0gdb_setup(void)
         *(volatile uint64_t*)(utss+0x34) = gadget_stack + 0xe0;
         *(volatile uint64_t*)(utss+0x3c) = gadget_stack + 0x1f0;
         *(volatile uint64_t*)(utss+0x4c) = gadget_stack + 0x440;
-        copyin(tss_for_cpu, utss, 0x68);
+        write_tss_ists(tss_for_cpu, utss);
     }
     uint64_t active_stack = gadget_stacks[active_cpu];
     kframe = active_stack + 0x1c8;
@@ -354,7 +361,7 @@ static void r0gdb_restore_gates(void)
         *(volatile uint64_t*)(utss+0x34) = og_tss[cpu][0];
         *(volatile uint64_t*)(utss+0x3c) = og_tss[cpu][1];
         *(volatile uint64_t*)(utss+0x4c) = og_tss[cpu][2];
-        copyin(tss_for_cpu, utss, 0x68);
+        write_tss_ists(tss_for_cpu, utss);
     }
 
     copyin(offsets.idt+1*16, og_idt1, 16);
