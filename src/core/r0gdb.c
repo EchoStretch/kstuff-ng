@@ -381,7 +381,12 @@ int r0gdb_rop_mode(void)
 {
     static int mode = -1;
     if(mode < 0)
-        mode = (r0gdb_get_fw_version() >> 16) >= 0x1400;
+    {
+        uint32_t ver = r0gdb_get_fw_version();
+        if(ver == 0)
+            return 0;
+        mode = (ver >> 16) >= 0x1400;
+    }
     return mode;
 }
 
@@ -1017,7 +1022,10 @@ int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d)
      * kdata anchor.  They differ by 0x1010000.  Firmware 3.00+ uses the same
      * anchor on both sides.
      */
-    if((r0gdb_get_fw_version() >> 16) <= 0x270)
+    uint32_t ver = r0gdb_get_fw_version();
+    if(!ver)
+        return -1;
+    if((ver >> 16) <= 0x270)
         kdata_base -= 0x1010000;
     if(!set_offsets())
     {
@@ -1029,9 +1037,14 @@ int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 //kernel_get_fw_version from sb's sdk
 uint32_t r0gdb_get_fw_version(void)
 {
+    static uint32_t cached = 0;
+    if(cached)
+        return cached;
     int mib[2] = {1, 46};
-    unsigned long size = sizeof(mib);
     unsigned int version = 0;
-    sysctl(mib, 2, &version, &size, 0, 0);
+    size_t size = sizeof(version);
+    if(sysctl(mib, 2, &version, &size, 0, 0) != 0 || size < sizeof(version) || version == 0)
+        return 0;
+    cached = version;
     return version;
 }

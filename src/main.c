@@ -10,10 +10,13 @@
 #include "fpkg/fpkg_manager.h"
 #include "shellui_patch.h"
 #include "core/diag.h"
-#if KSTUFF_KELF_NO_TF
 #include <ps5/kernel.h>
 #include "uelf/shared_area.h"
 #include "krw_lock.h"
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <time.h>
 
 /* The kernel R/W primitive is not thread-safe; unserialized status reads raced the FPKG install's own copies and returned its bytes. */
 static int status_copyout(uint64_t kaddr, void* dst, size_t len)
@@ -23,16 +26,8 @@ static int status_copyout(uint64_t kaddr, void* dst, size_t len)
     kstuff_krw_unlock();
     return rc;
 }
-#if KSTUFF_FSELF_P3
-#include <fcntl.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <time.h>
-#endif
 extern uint64_t kstuff_shared_area_kernel;
-#endif
 
-#if KSTUFF_FSELF_P3
 /* klog_printf from this process blocks while a game is in the foreground, so the relay loop only queues lines.
    A klog thread and a file thread each drain their own queue; a panic still leaves the synced file. */
 struct p3_queue
@@ -186,12 +181,7 @@ static void* p3_writer(void* arg)
 }
 
 #define DIAG_PRINTF p3_relay
-#else
-#define DIAG_PRINTF klog_printf
-#define P3_STAGE(s) ((void)0)
-#endif
 
-#if KSTUFF_FSELF_P3
 /* Prints trace events written since `*seen`; returns whether any were new. */
 static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
 {
@@ -217,11 +207,9 @@ static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
     }
     return 1;
 }
-#endif
 
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d);
 
-#if KSTUFF_FPKG_P2
 /* 14.22 sleepq_add stores td_wchan at +0xf8 and td_wmesg at +0x100; sx/mtx spin loops read td_state at +0x400 (4 = running). [INFERENCE] same on 14.00. */
 enum { TD_WCHAN = 0xf8, TD_WMESG = 0x100, TD_STATE = 0x400 };
 
@@ -267,7 +255,6 @@ static int is_p2_poisoned_word(uint64_t word)
     return owner == KSTUFF_GP_PROBE_POISON || owner == KSTUFF_IDX_LOCK_POISON
         || owner == KSTUFF_IDX_LOCK_HELD;
 }
-#endif
 
 int patch_app_db(void);
 
@@ -350,9 +337,13 @@ int main(void)
     }
 
     /* The SDK unloads payload code when main returns. Both workers live here. */
-#if KSTUFF_KELF_NO_TF
-    // UELF can't klog, so relay the lock-owner probe record from the shared area.
-#if KSTUFF_FPKG_P2
+    if((kernel_get_fw_version() >> 16) < 0x1400)
+    {
+        for(;;)
+            sleep(1);
+    }
+
+    // 14.xx no-TF: UELF can't klog, so relay the lock-owner probe / P2 / P3 / klogk records from the shared area.
     uint64_t p2_seen[4] = {0};
     uint64_t idx_seen[5] = {0};
     struct kstuff_fpkg_p2_clear_stats clear_seen = {0};
@@ -361,8 +352,6 @@ int main(void)
     uint64_t cleanup_seen[3] = {0};
     struct p2_scope_seen scope_seen[SHARED_FPKG_SCOPE_SLOTS] = {0};
     const uint64_t kdata_base = args->kdata_base_addr;
-#endif
-#if KSTUFF_FSELF_P3
     uint64_t p3_lock_seen[10] = {0};
     uint64_t p3_watch_seen[5] = {0};
     uint64_t p3_fself_seen[15] = {0};
@@ -383,23 +372,18 @@ int main(void)
     // Proves the relay itself kept running through a game session; a gap here means the thread was not scheduled.
     enum { P3_ALIVE_MS = 5000 };
     uint64_t p3_last_alive_ms = 0;
-#endif
 #if KSTUFF_KLOGK
     // state, busy, bad, rate, lines/256 last printed: drops are the counters to read when kstuff-k: #n numbers skip.
     uint64_t klogk_seen[5] = {0};
 #endif
     for(uint64_t seen = 0;;)
     {
-#if KSTUFF_FSELF_P3
         s_p3_iter++;
         P3_STAGE(P3_ST_TOP);
         const uint64_t p3_ms = p3_now_ms();
         const int p3_full_pass = p3_ms - p3_last_full_ms >= P3_FULL_PASS_MS;
         if(p3_full_pass)
             p3_last_full_ms = p3_ms;
-#else
-        const int p3_full_pass = 1;
-#endif
         P3_STAGE(P3_ST_PROBE);
         struct kstuff_gp_probe probe;
         int have_probe = p3_full_pass && kstuff_shared_area_kernel
@@ -415,7 +399,6 @@ int main(void)
                 (unsigned long)probe.ret[0], (unsigned long)probe.ret[1], (unsigned long)probe.ret[2],
                 (unsigned long)probe.ret[3], (unsigned long)probe.ret[4], (unsigned long)probe.ret[5]);
         }
-#if KSTUFF_FPKG_P2
         if(have_probe
         && (probe.p2_hijacks != p2_seen[0] || probe.p2_emulated != p2_seen[1]
          || probe.p2_last_failure != p2_seen[2] || probe.armed != p2_seen[3]))
@@ -508,7 +491,6 @@ int main(void)
         P3_STAGE(P3_ST_SCOPES);
         if(kstuff_shared_area_kernel && p3_full_pass)
             relay_p2_scopes(kdata_base, scope_seen);
-#endif
 #if KSTUFF_KLOGK
         struct kstuff_klogk klogk;
         if(p3_full_pass && kstuff_shared_area_kernel
@@ -528,7 +510,6 @@ int main(void)
                 (unsigned long)klogk.bad);
         }
 #endif
-#if KSTUFF_FSELF_P3
         P3_STAGE(P3_ST_P3COPY);
         struct kstuff_fself_p3 p3;
         const int have_p3 = kstuff_shared_area_kernel
@@ -626,12 +607,5 @@ int main(void)
         (void)getppid();
         P3_STAGE(P3_ST_SLEEP);
         usleep(p3_ms - p3_last_event_ms < P3_FAST_MS ? P3_FAST_POLL_US : P3_POLL_US);
-#else
-        sleep(1);
-#endif
     }
-#else
-    for(;;)
-        sleep(1);
-#endif
 }
