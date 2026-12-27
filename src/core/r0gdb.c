@@ -266,6 +266,14 @@ static int find_current_tss_cpu(void)
     return -1;
 }
 
+// Write only the IST slots: the scheduler updates rsp0 on every switch, and putting back a stale one corrupts another thread's kernel stack.
+static void write_tss_ists(uint64_t tss, uint64_t ist3, uint64_t ist4, uint64_t ist6)
+{
+    uint64_t ist34[2] = {ist3, ist4};
+    copyin(tss + 0x34, ist34, sizeof(ist34)); // IST3, IST4
+    copyin(tss + 0x4c, &ist6, sizeof(ist6));  // IST6
+}
+
 static int r0gdb_setup(void)
 {
     if(init_run)
@@ -301,17 +309,11 @@ static int r0gdb_setup(void)
     {
         uint64_t tss_for_cpu = offsets.tss_array + cpu * 0x68;
         uint64_t gadget_stack = gadget_stacks[cpu];
-        char utss[0x68];
-        copyout(utss, tss_for_cpu, 0x68);
-        og_tss[cpu][0] = *(volatile uint64_t*)(utss+0x34);
-        og_tss[cpu][1] = *(volatile uint64_t*)(utss+0x3c);
-        og_tss[cpu][2] = *(volatile uint64_t*)(utss+0x4c);
+        copyout(og_tss[cpu], tss_for_cpu + 0x34, 16);
+        copyout(&og_tss[cpu][2], tss_for_cpu + 0x4c, 8);
         if(cpu == active_cpu)
-            kstack = *(volatile uint64_t*)(utss+0x3c) - 0x28;
-        *(volatile uint64_t*)(utss+0x34) = gadget_stack + 0xe0;
-        *(volatile uint64_t*)(utss+0x3c) = gadget_stack + 0x1f0;
-        *(volatile uint64_t*)(utss+0x4c) = gadget_stack + 0x440;
-        copyin(tss_for_cpu, utss, 0x68);
+            kstack = og_tss[cpu][1] - 0x28;
+        write_tss_ists(tss_for_cpu, gadget_stack + 0xe0, gadget_stack + 0x1f0, gadget_stack + 0x440);
     }
     uint64_t active_stack = gadget_stacks[active_cpu];
     kframe = active_stack + 0x1c8;
@@ -340,7 +342,7 @@ static int r0gdb_setup(void)
     gate[4] = 6;
     copyin(offsets.idt+179*16, gate, 16);
     init_run = 1;
-    klog_printf("kstuff-ng: DIAG SET_OK r0gdb_setup done (idt gates installed)\n"); diag_settle(150000);
+    LOAD_LOG("kstuff-ng: DIAG SET_OK r0gdb_setup done (idt gates installed)\n"); diag_settle(150000);
     return 0;
 }
 
@@ -349,12 +351,7 @@ static void r0gdb_restore_gates(void)
     for(int cpu = 0; cpu < R0GDB_CPU_COUNT; cpu++)
     {
         uint64_t tss_for_cpu = offsets.tss_array + cpu * 0x68;
-        char utss[0x68];
-        copyout(utss, tss_for_cpu, 0x68);
-        *(volatile uint64_t*)(utss+0x34) = og_tss[cpu][0];
-        *(volatile uint64_t*)(utss+0x3c) = og_tss[cpu][1];
-        *(volatile uint64_t*)(utss+0x4c) = og_tss[cpu][2];
-        copyin(tss_for_cpu, utss, 0x68);
+        write_tss_ists(tss_for_cpu, og_tss[cpu][0], og_tss[cpu][1], og_tss[cpu][2]);
     }
 
     copyin(offsets.idt+1*16, og_idt1, 16);
@@ -557,9 +554,9 @@ static int r0gdb_trace(size_t trace_size)
     {
         if(r0gdb_setup())
             goto fail_trace_setup;
-        klog_printf("kstuff-ng: DIAG TRC_SETUP_OK calling first run_in_kernel (wrmsr MSR_SF_MASK)\n"); diag_settle(150000);
+        LOAD_LOG("kstuff-ng: DIAG TRC_SETUP_OK calling first run_in_kernel (wrmsr MSR_SF_MASK)\n"); diag_settle(150000);
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) & -0x101);
-        klog_printf("kstuff-ng: DIAG TRC_MSR_OK run_in_kernel works\n"); diag_settle(150000);
+        LOAD_LOG("kstuff-ng: DIAG TRC_MSR_OK run_in_kernel works\n"); diag_settle(150000);
         char* stack = mmap(0, 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
         if(stack == MAP_FAILED)
             goto fail_trace_setup;
@@ -725,7 +722,6 @@ uint64_t r0gdb_kfncall(uint64_t fn, ...)
     fncall_fn = fn;
     if(r0gdb_instrument(0))
         return 0;
-    klog_printf("kstuff-ng: DIAG KF_INSTR_OK instrument+trace returned; about to trace getpid\n"); diag_settle(150000);
     void(*p_getpid)(void) = WRAPPER(getpid);
     trace_prog = getpid_to_fncall;
     if(!sys_getpid)
