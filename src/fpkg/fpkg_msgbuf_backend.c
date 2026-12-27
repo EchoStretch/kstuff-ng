@@ -146,6 +146,32 @@ static int alias_1423_read_u64(uint64_t va, uint64_t *out) {
                                          out, sizeof(*out));
 }
 
+/* The first stock-memory read already makes the A53 copy every byte from
+ * 0x100008 through ALIAS_1423_LANDING into the DMA reply. Pull the L1/L2
+ * checks and the dispatch snapshot out of that one reply instead of asking
+ * the A53 to copy the same stock memory four more times. The landing stays
+ * unchanged, so the MDSR window and every race below keep the #108 timing. */
+enum {
+    ALIAS_1423_PRE_READ_BASE = (int)ALIAS_1423_L1_ENTRY_VA,
+    ALIAS_1423_PRE_READ_END = (int)(ALIAS_1423_DISPATCH_VA +
+                                    ALIAS_1423_DISPATCH_LEN),
+    ALIAS_1423_PRE_READ_SIZE = ALIAS_1423_PRE_READ_END -
+                               ALIAS_1423_PRE_READ_BASE,
+};
+
+_Static_assert(ALIAS_1423_PRE_READ_END > ALIAS_1423_PRE_READ_BASE,
+               "alias-1423 pre-race window direction");
+_Static_assert(ALIAS_1423_PRE_READ_SIZE <= 0x20000,
+               "alias-1423 pre-race window unexpectedly large");
+_Static_assert(ALIAS_1423_L2_TABLE_VA + 0x1C0U * 8U >=
+                   ALIAS_1423_PRE_READ_BASE &&
+               ALIAS_1423_L2_TABLE_VA + 0x1C9U * 8U + 8U <=
+                   ALIAS_1423_PRE_READ_END,
+               "alias-1423 L2 checks must fit the merged window");
+_Static_assert(ALIAS_1423_DISPATCH_VA + ALIAS_1423_DISPATCH_LEN ==
+                   ALIAS_1423_PRE_READ_END,
+               "alias-1423 dispatch snapshot must end the merged window");
+
 static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                               const struct fpkg_bootstrap_record *records,
                               uint32_t count) {
@@ -185,31 +211,58 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
         return FPKG_PATCH_FAILURE;
     }
     uint64_t l1 = 0, buf_desc = 0, test_desc = 0, exec_desc = 0;
-    if (alias_1423_read_u64(ALIAS_1423_L1_ENTRY_VA, &l1) != 0 ||
-        (l1 & 3ULL) != 3ULL ||
+    uint8_t snapshot[ALIAS_1423_DISPATCH_LEN];
+    {
+        uint8_t *pre = malloc(ALIAS_1423_PRE_READ_SIZE);
+        if (!pre) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 pre-race window allocation failed\n");
+            return FPKG_PATCH_FAILURE;
+        }
+        const int read_rc = a53_transport_alias_read_1423(
+            ALIAS_1423_PRE_READ_BASE, ALIAS_1423_LANDING, pre,
+            ALIAS_1423_PRE_READ_SIZE);
+        if (read_rc == 0) {
+            memcpy(&l1,
+                   pre + (size_t)(ALIAS_1423_L1_ENTRY_VA -
+                                  ALIAS_1423_PRE_READ_BASE),
+                   sizeof(l1));
+            memcpy(&buf_desc,
+                   pre + (size_t)(ALIAS_1423_L2_TABLE_VA + 0x1C0U * 8U -
+                                  ALIAS_1423_PRE_READ_BASE),
+                   sizeof(buf_desc));
+            memcpy(&test_desc,
+                   pre + (size_t)(ALIAS_1423_L2_TABLE_VA + 0x1C8U * 8U -
+                                  ALIAS_1423_PRE_READ_BASE),
+                   sizeof(test_desc));
+            memcpy(&exec_desc,
+                   pre + (size_t)(ALIAS_1423_L2_TABLE_VA + 0x1C9U * 8U -
+                                  ALIAS_1423_PRE_READ_BASE),
+                   sizeof(exec_desc));
+            memcpy(snapshot,
+                   pre + (size_t)(ALIAS_1423_DISPATCH_VA -
+                                  ALIAS_1423_PRE_READ_BASE),
+                   sizeof(snapshot));
+        }
+        free(pre);
+        if (read_rc != 0) {
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 stock pre-race read failed\n");
+            return FPKG_PATCH_FAILURE;
+        }
+    }
+    if ((l1 & 3ULL) != 3ULL ||
         (l1 & 0x0000FFFFFFFFF000ULL) != 0x88002000ULL) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 L1[1] mismatch: 0x%llx\n",
                     (unsigned long long)l1);
         return FPKG_PATCH_FAILURE;
     }
-    if (alias_1423_read_u64(ALIAS_1423_L2_TABLE_VA + 0x1C0U * 8U, &buf_desc) != 0 ||
-        (buf_desc & ~ALIAS_1423_UXN_BIT) != 0x78000741ULL ||
-        alias_1423_read_u64(ALIAS_1423_L2_TABLE_VA + 0x1C8U * 8U, &test_desc) != 0 ||
+    if ((buf_desc & ~ALIAS_1423_UXN_BIT) != 0x78000741ULL ||
         (test_desc & ~ALIAS_1423_UXN_BIT) != ALIAS_1423_STOCK_TEST ||
-        alias_1423_read_u64(ALIAS_1423_L2_TABLE_VA + 0x1C9U * 8U, &exec_desc) != 0 ||
         (exec_desc & ~ALIAS_1423_UXN_BIT) != ALIAS_1423_STOCK_EXEC) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 L2 table is not stock: "
                     "buf=0x%llx test=0x%llx exec=0x%llx\n",
                     (unsigned long long)buf_desc,
                     (unsigned long long)test_desc,
                     (unsigned long long)exec_desc);
-        return FPKG_PATCH_FAILURE;
-    }
-    uint8_t snapshot[ALIAS_1423_DISPATCH_LEN];
-    if (a53_transport_alias_read_1423(ALIAS_1423_DISPATCH_VA,
-                                      ALIAS_1423_LANDING, snapshot,
-                                      sizeof(snapshot)) != 0) {
-        klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch snapshot read failed\n");
         return FPKG_PATCH_FAILURE;
     }
     {
