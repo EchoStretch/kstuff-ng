@@ -111,8 +111,7 @@ static void widen_mprotect_max_prot(uint64_t* regs)
     if(!found)
         return;
 
-    // vm_map entries are linked in address order. The field offsets match
-    // the vmem_entry layout used by kstuff_widen_max_prot() in core_main.c.
+    // vm_map entries are linked in address order.
     // The walk follows entry+0x08 through a live, lock-free map, so re-validate
     // each node before writing max_protection: a torn/stale `next` caught mid
     // splay-rotation can land on a mapped-but-unrelated kernel allocation, and
@@ -538,11 +537,20 @@ void handle(uint64_t* regs)
     else if(!initial_from_user && !initial_from_copyio
          && intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
     {
-        int sysno = kpeek64(kpeek64(regs[RDI]+td_frame) + iret_rax);
+        uint64_t frame = kpeek64(regs[RDI] + td_frame);
+        uint32_t sysno = (uint32_t)kpeek64(frame + iret_rax);
+        // Indirect syscall(N, ...) / __syscall(N, ...) keep tf_rax == 0 or 198
+        // while cpu_fetch_syscall_args dispatches sv_table[tf_rdi].sy_call.
+        if(sysno == 0 || sysno == 198)
+            sysno = (uint32_t)kpeek64(frame + iret_rdi);
         uint64_t proc = kpeek64(regs[RDI]+td_proc);
         uint64_t proc_sysent = kpeek64(proc + (uint64_t)p_sysent);
         int is_ps4 = (proc_sysent == (uint64_t)sysentvec_ps4);
-        regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + sysno * sizeof(struct sysent);
+        uint32_t sv_size = 0;
+        if(copy_u32_from_kernel(&sv_size, proc_sysent + __builtin_offsetof(struct sysentvec, sv_size))
+        || !sv_size || sysno >= sv_size)
+            sysno = 0;
+        regs[RAX] = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + (uint64_t)sysno * sizeof(struct sysent);
         regs[RIP] = kpeek64(regs[RAX] + __builtin_offsetof(struct sysent, sy_call));
         handle_syscall(regs, 1);
     }
