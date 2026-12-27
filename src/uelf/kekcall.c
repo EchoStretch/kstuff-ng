@@ -128,6 +128,8 @@ int handle_kekcall(uint64_t* regs, uint64_t* args, uint32_t nr)
     }
     else if(nr == 2)
     {
+        if(uelf_is_no_tf())
+            return EFAULT;
         uint64_t stack_frame[14] = {(uint64_t)doreti_iret, MKTRAP(TRAP_KEKCALL, 1), [12] = regs[RDI]};
         if(push_stack_checked(regs, stack_frame, sizeof(stack_frame)))
             return EFAULT;
@@ -203,6 +205,11 @@ void handle_kekcall_trap(uint64_t* regs, uint32_t trap)
         if((uint32_t)regs[RAX])
             return;
         if(copy_to_kernel(tail[6]+td_retval, &(const uint64_t){0}, sizeof(uint64_t)))
+        {
+            regs[RAX] = EFAULT;
+            return;
+        }
+        if(uelf_is_no_tf())
         {
             regs[RAX] = EFAULT;
             return;

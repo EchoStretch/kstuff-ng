@@ -705,7 +705,6 @@ enum run_gadget_result
     RUN_GADGET_RESULT_FULL,
 };
 
-#if KSTUFF_KELF_NO_TF
 extern char nop_ret[];
 
 /* #BP rip of a completed gadget, learned from a bare ret because 14.xx kernel text is execute-only. */
@@ -754,44 +753,33 @@ static __attribute__((noinline)) int run_gadget_result_checked(
     METRIC_TIME(run_gadget_cycles_total, run_gadget_cycles_max, start_cycles); \
     return _run_gadget_result; \
 } while(0)
-    if(!gadget_int3_rip && learn_gadget_int3_rip())
-        RETURN_RUN_GADGET(EFAULT);
-    uint64_t frame[NREGS + 1];
-    uint64_t just_return;
-    if(run_ret_gadget_once(regs, &just_return, frame)
-    || frame[RIP] != gadget_int3_rip)
-        RETURN_RUN_GADGET(EFAULT);
-    if(result == RUN_GADGET_RESULT_NONE)
-        RETURN_RUN_GADGET(0);
-
-    uint64_t jr_frame[5];
-    if(copy_from_just_return_cached(jr_frame, just_return, sizeof(jr_frame)))
-        RETURN_RUN_GADGET(EFAULT);
-    if(result == RUN_GADGET_RESULT_RAX)
+    if(uelf_is_no_tf())
     {
-        *rax = jr_frame[4];
+        if(!gadget_int3_rip && learn_gadget_int3_rip())
+            RETURN_RUN_GADGET(EFAULT);
+        uint64_t frame[NREGS + 1];
+        uint64_t just_return;
+        if(run_ret_gadget_once(regs, &just_return, frame)
+        || frame[RIP] != gadget_int3_rip)
+            RETURN_RUN_GADGET(EFAULT);
+        if(result == RUN_GADGET_RESULT_NONE)
+            RETURN_RUN_GADGET(0);
+
+        uint64_t jr_frame[5];
+        if(copy_from_just_return_cached(jr_frame, just_return, sizeof(jr_frame)))
+            RETURN_RUN_GADGET(EFAULT);
+        if(result == RUN_GADGET_RESULT_RAX)
+        {
+            *rax = jr_frame[4];
+            RETURN_RUN_GADGET(0);
+        }
+        memcpy(regs, frame, NREGS * sizeof(*regs));
+        regs[RDX] = jr_frame[2];
+        regs[RCX] = jr_frame[3];
+        regs[RAX] = jr_frame[4];
         RETURN_RUN_GADGET(0);
     }
-    memcpy(regs, frame, NREGS * sizeof(*regs));
-    regs[RDX] = jr_frame[2];
-    regs[RCX] = jr_frame[3];
-    regs[RAX] = jr_frame[4];
-    RETURN_RUN_GADGET(0);
-#undef RETURN_RUN_GADGET
-}
-#else
-static __attribute__((noinline)) int run_gadget_result_checked(
-    uint64_t* regs, enum run_gadget_result result, uint64_t* rax)
-{
-    METRIC_INC(run_gadget_calls);
-    METRIC_TIME_START(start_cycles);
-#define RETURN_RUN_GADGET(value) do { \
-    int _run_gadget_result = (value); \
-    if(_run_gadget_result) \
-        METRIC_INC(run_gadget_failures); \
-    METRIC_TIME(run_gadget_cycles_total, run_gadget_cycles_max, start_cycles); \
-    return _run_gadget_result; \
-} while(0)
+
     if(copy_to_trap_frame_cached(regs, NREGS*8))
         RETURN_RUN_GADGET(EFAULT);
     uint64_t just_return = yield();
@@ -823,7 +811,6 @@ static __attribute__((noinline)) int run_gadget_result_checked(
     RETURN_RUN_GADGET(0);
 #undef RETURN_RUN_GADGET
 }
-#endif
 
 __attribute__((noinline)) int run_gadget_checked(uint64_t* regs)
 {
@@ -854,7 +841,6 @@ extern char pop_all_iret[];
 extern char doreti_iret[];
 extern char syscall_after[];
 
-#if KSTUFF_KELF_NO_TF
 extern char savectx_cr0[];
 
 /* savectx entered at its CR0 read is ret-terminated; it stores CR0-CR4 and a fixed MSR set into the KELF gadget ctx. */
@@ -869,18 +855,18 @@ static int savectx_read_checked(size_t offset, uint64_t* value)
         return EFAULT;
     return copy_u64_from_kernel(value, ctx + offset);
 }
-#endif
 
 int read_dbgregs_checked(uint64_t* dr)
 {
     METRIC_INC(dbg_read_calls);
-#if KSTUFF_KELF_NO_TF
-    /* No-TF builds never arm a DR, so report the reset state instead of reading through a single-step gadget. */
-    dr[0] = dr[1] = dr[2] = dr[3] = 0;
-    dr[4] = 0xffff0ff0;
-    dr[5] = 0x400;
-    return 0;
-#endif
+    if(uelf_is_no_tf())
+    {
+        /* No-TF mode never arms a DR, so report the reset state instead of reading through a single-step gadget. */
+        dr[0] = dr[1] = dr[2] = dr[3] = 0;
+        dr[4] = 0xffff0ff0;
+        dr[5] = 0x400;
+        return 0;
+    }
     uint64_t regs[NREGS] = { [RIP] = (uint64_t)dr2gpr_start, 0x20, 2, 0, 0, [R8] = 0xdeadbeefdeadbeef };
     if(run_gadget_checked(regs))
         return EFAULT;
@@ -909,10 +895,11 @@ int write_dbgregs_checked(const uint64_t* dr)
                    "cpu_switch scratch overlaps the iret frame");
 
     METRIC_INC(dbg_write_calls);
-#if KSTUFF_KELF_NO_TF
-    /* Restoring the disabled state is a no-op; arming a breakpoint would raise a #DB that never returns on 14.xx. */
-    return (dr[5] & 0xff) ? EFAULT : 0;
-#endif
+    if(uelf_is_no_tf())
+    {
+        /* Restoring the disabled state is a no-op; arming a breakpoint would raise a #DB that never returns on 14.xx. */
+        return (dr[5] & 0xff) ? EFAULT : 0;
+    }
     METRIC_INC(dbg_write_chain_calls);
     METRIC_INC(dbg_write_elided_gadgets);
 
@@ -1009,23 +996,24 @@ int install_dbgregs_checked(const uint64_t* dr,
 int rdmsr(uint32_t which, uint64_t* ans)
 {
     METRIC_INC(msr_read_calls);
-#if KSTUFF_KELF_NO_TF
-    /* The identical 14.xx entry region has no ret-terminated generic RDMSR, so only savectx's MSR set is readable. */
-    size_t offset;
-    switch(which)
+    if(uelf_is_no_tf())
     {
-    case 0xc0000100: offset = 0x40; break; /* FS_BASE */
-    case 0xc0000101: offset = 0x48; break; /* GS_BASE */
-    case 0xc0000102: offset = 0x50; break; /* KERNEL_GS_BASE */
-    case 0xc0000080: offset = 0x120; break; /* EFER */
-    case 0xc0000081: offset = 0x128; break; /* STAR */
-    case 0xc0000082: offset = 0x130; break; /* LSTAR */
-    case 0xc0000083: offset = 0x138; break; /* CSTAR */
-    case 0xc0000084: offset = 0x140; break; /* SFMASK */
-    default: return 0;
+        /* The identical 14.xx entry region has no ret-terminated generic RDMSR, so only savectx's MSR set is readable. */
+        size_t offset;
+        switch(which)
+        {
+        case 0xc0000100: offset = 0x40; break; /* FS_BASE */
+        case 0xc0000101: offset = 0x48; break; /* GS_BASE */
+        case 0xc0000102: offset = 0x50; break; /* KERNEL_GS_BASE */
+        case 0xc0000080: offset = 0x120; break; /* EFER */
+        case 0xc0000081: offset = 0x128; break; /* STAR */
+        case 0xc0000082: offset = 0x130; break; /* LSTAR */
+        case 0xc0000083: offset = 0x138; break; /* CSTAR */
+        case 0xc0000084: offset = 0x140; break; /* SFMASK */
+        default: return 0;
+        }
+        return !savectx_read_checked(offset, ans);
     }
-    return !savectx_read_checked(offset, ans);
-#else
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)rdmsr_start, 0x20, 0x102, 0, 0,
         [RCX] = which,
@@ -1036,12 +1024,13 @@ int rdmsr(uint32_t which, uint64_t* ans)
         return 0;
     *ans = regs[RDX] << 32 | (uint32_t)regs[RAX];
     return 1;
-#endif
 }
 
 int wrmsr(uint32_t which, uint64_t value)
 {
     METRIC_INC(msr_write_calls);
+    if(uelf_is_no_tf())
+        return 0;
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)wrmsr_ret, 0x20, 0x102, 0, 0,
         [RCX] = which,
@@ -1071,14 +1060,12 @@ static int cr0_chain_available(void)
 static int read_cr0_checked(uint64_t* cr0)
 {
     METRIC_INC(cr0_read_calls);
-#if KSTUFF_KELF_NO_TF
-    return savectx_read_checked(0x58, cr0) ? EFAULT : 0;
-#else
+    if(uelf_is_no_tf())
+        return savectx_read_checked(0x58, cr0) ? EFAULT : 0;
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)mov_rax_cr0, 0x20, 0x102, 0, 0,
     };
     return run_gadget_capture_rax_checked(regs, cr0) ? EFAULT : 0;
-#endif
 }
 
 static int read_cr0_clear_ts_legacy_checked(uint64_t* cr0)
@@ -1274,7 +1261,6 @@ void start_syscall_with_dbgregs(uint64_t* regs, const uint64_t* dbgregs)
     }
 }
 
-#if KSTUFF_FPKG_P2
 int start_syscall_with_exit_hook(uint64_t* regs, uint64_t exit_flags)
 {
     // Same frame as start_syscall_with_dbgregs minus the DR install: had_dbregs=1 keeps pcb_flags untouched and the reset DR7 restore is a no-op under no-TF.
@@ -1285,7 +1271,6 @@ int start_syscall_with_exit_hook(uint64_t* regs, uint64_t exit_flags)
     };
     return push_stack_checked(regs, stack_frame, sizeof(stack_frame));
 }
-#endif
 
 void handle_utils_trap(uint64_t* regs, uint32_t trapno)
 {
@@ -1300,10 +1285,9 @@ void handle_utils_trap(uint64_t* regs, uint32_t trapno)
             return;
         if(restore_dbgregs_state_checked(tail+2, tail[0]))
             return;
-#if KSTUFF_FPKG_P2
-        if(tail[1] & (SYSCALL_EXIT_FPKG_P2_DISARM | SYSCALL_EXIT_FPKG_P2_RESERVE))
+        if(uelf_is_no_tf()
+        && (tail[1] & (SYSCALL_EXIT_FPKG_P2_DISARM | SYSCALL_EXIT_FPKG_P2_RESERVE)))
             fpkg_p2_syscall_exit(tail[1]);
-#endif
         regs[RSP] += FRAME_QWORDS * sizeof(uint64_t);
         regs[RIP] = tail[8];
         finish_npdrm_ioctl_state();

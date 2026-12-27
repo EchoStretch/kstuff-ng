@@ -5,23 +5,11 @@
 #ifndef KSTUFF_OBS
 #define KSTUFF_OBS 0
 #endif
-#ifndef KSTUFF_FPKG_P2
-#define KSTUFF_FPKG_P2 0
-#endif
 #ifndef KSTUFF_FSELF_P3_DENY
 #define KSTUFF_FSELF_P3_DENY 0
 #endif
-#ifndef KSTUFF_FSELF_P3
-#define KSTUFF_FSELF_P3 0
-#endif
-#if KSTUFF_FPKG_P2 && !KSTUFF_KELF_NO_TF
-#error "KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF"
-#endif
 #ifndef KSTUFF_KLOGK
 #define KSTUFF_KLOGK 0
-#endif
-#if KSTUFF_KLOGK && !KSTUFF_KELF_NO_TF
-#error "KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF"
 #endif
 
 #if KSTUFF_KLOGK
@@ -105,7 +93,6 @@ struct kstuff_klogk
 };
 #endif
 
-#if KSTUFF_KELF_NO_TF
 /* Non-canonical owner planted in a free sx lock word: the next acquirer's owner-state read faults with #GP. Tag differs from the 0xdeb7 crypt poison. */
 #define KSTUFF_GP_PROBE_POISON 0xdeb6c0ffee000000ull
 
@@ -121,7 +108,6 @@ struct kstuff_gp_probe
     uint64_t rsp;
     uint64_t thread;
     uint64_t ret[6];
-#if KSTUFF_FPKG_P2
     /* FPKG syscalls holding SblPfs:sx armed (one per scope, see kstuff_fpkg_scope.p2_armed); the lock is re-poisoned while nonzero. */
     uint64_t armed;
     /* DMEM offset of lock+0x18, cached at arm time so re-poisoning needs no page walk. */
@@ -166,10 +152,8 @@ struct kstuff_gp_probe
     uint64_t cleanup_planted;
     uint64_t cleanup_emulated;
     uint64_t cleanup_last_failure;
-#endif
 };
 
-#if KSTUFF_FPKG_P2
 /* Planted over verifyImage's sx_xlock return slot; its `ret` then raises #GP. Tag differs from the 0xdeb6 lock and 0xdeb7 crypt poisons. */
 #define KSTUFF_FPKG_P2_TAG 0xdeb5c0ffee000000ull
 /* Planted over sceSblPfsClearKey's sx_xlock return slot; the low bit keeps it apart from verifyImage's tag so each resumes at its own real return. */
@@ -195,9 +179,7 @@ struct kstuff_fpkg_p2_clear_stats
     /* Any other pair: stock ClearKey ran unchanged. */
     uint64_t stock;
 };
-#endif
 
-#if KSTUFF_FSELF_P3
 /* "auth sm sx" owner word while free and hooked: every authmgr acquirer's owner-state read faults into UELF. */
 #define KSTUFF_FSELF_P3_FREE 0xdeb0c0ffee000000ull
 /* Owner word while UELF holds "auth sm sx" for one authmgr call; contenders are parked on the shadow sx. */
@@ -324,8 +306,6 @@ struct kstuff_fself_p3
     uint64_t trace_seq;
     struct kstuff_fself_p3_event trace[SHARED_FSELF_P3_TRACE_SLOTS];
 };
-#endif
-#endif
 
 enum {
     SHARED_FAKE_KEY_SLOTS = 63,
@@ -336,11 +316,13 @@ enum {
     SHARED_IOCTL_COM_TRACK_CAP = 128,
 };
 
-#if KSTUFF_OBS || KSTUFF_FPKG_P2 || KSTUFF_FSELF_P3
-enum { SHARED_AREA_SIZE = 16384 };
+#if KSTUFF_OBS
+enum { SHARED_AREA_SIZE = 24576 };
 #else
-enum { SHARED_AREA_SIZE = 8192 };
+enum { SHARED_AREA_SIZE = 16384 };
 #endif
+_Static_assert(SHARED_AREA_SIZE <= 32768 && (SHARED_AREA_SIZE & 4095) == 0,
+               "SHARED_AREA_SIZE must be page-aligned and fit in the comparison_table slack");
 
 struct kstuff_fpkg_plaintext_latch
 {
@@ -352,7 +334,6 @@ struct kstuff_fpkg_scope
 {
     uint64_t td;
     uint64_t state;
-#if KSTUFF_FPKG_P2
     /* Stack slot holding a P2 tag for this thread, 0 when none is outstanding; the hooked calls are sequential per thread, so one slot covers all three. */
     uint64_t p2_slot;
     /* Locks this thread's current FPKG syscall armed (FPKG_P2_LOCK_*), so every disarm path drops each count at most once. */
@@ -360,7 +341,6 @@ struct kstuff_fpkg_scope
     /* Real return address behind KSTUFF_FPKG_P2_CLEAR_RET_TAG and the fake pair (XTS << 32 | CMAC) to release there. */
     uint64_t p2_clear_return;
     uint64_t p2_clear_pair;
-#endif
 };
 
 /*
@@ -759,12 +739,8 @@ struct shared_area_layout
 {
     uint64_t bitmask;
     uint64_t ready_mask;
-#if KSTUFF_FPKG_P2
-    /* Reuses the former pad so the non-P2 layouts keep their offsets. */
+    /* Reuses the former pad so layout offsets stay aligned. */
     struct kstuff_fpkg_p2_clear_stats p2_clear;
-#else
-    char pad[16];
-#endif
     uint8_t key_data[SHARED_FAKE_KEY_SLOTS][32];
     /* A53 patch readiness is shared by every per-CPU uelf image. */
     uint64_t fpkg_a53_patch_ready;
@@ -784,12 +760,8 @@ struct shared_area_layout
     uint64_t fpkg_plaintext_key_pairs_reserved;
     /* Kernel-only pool of shadow contexts; no UELF alias is needed. */
     uint64_t fpkg_resume_shadow_kernel;
-#if KSTUFF_KELF_NO_TF
     struct kstuff_gp_probe gp_probe;
-#endif
-#if KSTUFF_FSELF_P3
     struct kstuff_fself_p3 fself_p3;
-#endif
 #if KSTUFF_KLOGK
     struct kstuff_klogk klogk;
 #endif
@@ -824,16 +796,8 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_entry) == 24, "unexpected ioctl co
 _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl com table size");
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
-#if KSTUFF_KELF_NO_TF
-#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + KSTUFF_FPKG_P2 * SHARED_FPKG_SCOPE_SLOTS * 4 * sizeof(uint64_t))
-#else
-#define KSTUFF_GP_PROBE_SIZE 0
-#endif
-#if KSTUFF_FSELF_P3
+#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + SHARED_FPKG_SCOPE_SLOTS * 4 * sizeof(uint64_t))
 #define KSTUFF_FSELF_P3_SIZE sizeof(struct kstuff_fself_p3)
-#else
-#define KSTUFF_FSELF_P3_SIZE 0
-#endif
 #if KSTUFF_KLOGK
 #define KSTUFF_KLOGK_SIZE sizeof(struct kstuff_klogk)
 #else

@@ -320,6 +320,8 @@ static uint64_t dbgregs_for_decryptMultipleSelfBlocks[6] = {
 
 void handle_fself_syscall(uint64_t* regs)
 {
+    if(uelf_is_no_tf())
+        return;
     s_header_cache.valid = 0;
     s_context_cache.valid = 0;
 	start_syscall_with_dbgregs(regs, dbgregs_for_fself);
@@ -341,10 +343,8 @@ void handle_fself_trap(uint64_t* regs, uint32_t trapno)
         regs[RSP] += sizeof(fself_header_backup);
         regs[RIP] = *(uint64_t*)(fself_header_backup + sizeof(fself_header_backup) - 8);
     }
-#if KSTUFF_FSELF_P3
-    else if(trapno == FSELF_P3_TRAP_RETURN)
+    else if(uelf_is_no_tf() && trapno == FSELF_P3_TRAP_RETURN)
         fself_p3_handle_return(regs);
-#endif
 }
 
 
@@ -626,7 +626,6 @@ int try_handle_fself_trap(uint64_t* regs)
 #undef RETURN_FSELF_TRAP
 }
 
-#if KSTUFF_FSELF_P3
 /*
  * No-TF FSELF: every authmgr SAMU call is `sx_xlock(auth sm sx); mailbox;
  * sx_xunlock`.  The free lock word carries KSTUFF_FSELF_P3_FREE, so each
@@ -1834,6 +1833,5 @@ void fself_p3_handle_return(uint64_t* regs)
     else
         fself_p3_fail(FSELF_P3_FAIL_RETURN);
 }
-#endif
 
 #endif

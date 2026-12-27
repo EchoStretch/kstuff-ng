@@ -24,6 +24,11 @@ extern char dmem[];
 #define DMEM dmem
 #define FWVER ((uint64_t)(uintptr_t)fwver)
 
+static inline int uelf_is_no_tf(void)
+{
+    return FWVER >= 0x1400;
+}
+
 static inline int uelf_dmem_range_valid(uint64_t address, uint64_t size)
 {
     const uint64_t dmem_size = 1ull << 39;
@@ -66,9 +71,7 @@ int read_cr0_clear_ts_checked(uint64_t* cr0);
 int write_cr0_checked(uint64_t cr0);
 int defer_cr0_restore_checked(uint64_t cr0);
 void start_syscall_with_dbgregs(uint64_t* regs, const uint64_t* dbgregs);
-#if KSTUFF_FPKG_P2
 int start_syscall_with_exit_hook(uint64_t* regs, uint64_t exit_flags);
-#endif
 void handle_utils_trap(uint64_t* regs, uint32_t trapno);
 void handle_syscall(uint64_t* regs, int allow_kekcall);
 int rdmsr(uint32_t which, uint64_t* ans);

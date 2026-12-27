@@ -360,6 +360,8 @@ static void klogk_write(const struct klogk_line* line)
 
 void klogk(int cls, const char* fmt, ...)
 {
+    if(!uelf_is_no_tf())
+        return;
     if(!__atomic_load_n(&shared_area.klogk.kdata, __ATOMIC_ACQUIRE))
         return;
     const uint64_t seq = __atomic_fetch_add(&shared_area.klogk.seq, 1, __ATOMIC_RELAXED);

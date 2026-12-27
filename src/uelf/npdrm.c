@@ -15,9 +15,7 @@
 extern char sceSblServiceMailbox_lr_npdrm_cmd_5[];
 extern char sceSblServiceMailbox_lr_npdrm_cmd_6[];
 extern char sceSblServiceMailbox[];
-#if KSTUFF_KELF_NO_TF
 extern char syscall_after[];
-#endif
 
 /* Byte-swap a validated debug RIF into the kernel's RifOutput layout.  The
  * no-TF ioctl path forces endTimestamp to INT64_MAX: ShellCore's license gate
@@ -243,7 +241,6 @@ int try_handle_npdrm_mailbox(uint64_t *regs, uint64_t lr)
 #undef RETURN_NPDRM
 }
 
-#if KSTUFF_KELF_NO_TF
 enum {
     NPDRM_IOCTL_VERIFY    = 0xC0204E0D, /* RifManager verify  -> SAMU msg 5 */
     NPDRM_IOCTL_DECRYPT   = 0xC0204E0E, /* decrypt, emits keys -> SAMU msg 6 */
@@ -402,11 +399,10 @@ int try_emulate_npdrm_ioctl(uint64_t* regs, uint64_t com)
     KLOGK(KLOGK_ROUTINE, "npdrm ioctl emu com=0x%x dec=%d", (unsigned)com, is_decrypt);
     return 1;
 }
-#else
+
 static const uint64_t dbgregs_for_ioctl[6] = {
     (uint64_t)sceSblServiceMailbox, 0, 0, 0,
     0, 0x401};
-#endif
 
 void handle_ioctl_syscall(uint64_t *regs)
 {
@@ -417,10 +413,11 @@ void handle_ioctl_syscall(uint64_t *regs)
     if(copy_from_kernel(&uap, regs[RSI], sizeof(uap)))
     {
         METRIC_INC(ioctl_prefilter_copy_in_fail_open);
-#if KSTUFF_KELF_NO_TF
-        /* No mailbox DR to arm on 14.xx; let the native ioctl run. */
-        return;
-#endif
+        if(uelf_is_no_tf())
+        {
+            /* No mailbox DR to arm on 14.xx; let the native ioctl run. */
+            return;
+        }
     }
     else
     {
@@ -436,15 +433,14 @@ void handle_ioctl_syscall(uint64_t *regs)
         s_current_ioctl_state.valid = 1;
         observe_ioctl_com_total(com);
 #endif
-#if KSTUFF_KELF_NO_TF
-        /* Emulate npdrm verify/decrypt here; anything else returns to native. */
-        observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
-        try_emulate_npdrm_ioctl(regs, com);
-        return;
-#endif
+        if(uelf_is_no_tf())
+        {
+            /* Emulate npdrm verify/decrypt here; anything else returns to native. */
+            observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
+            try_emulate_npdrm_ioctl(regs, com);
+            return;
+        }
     }
-#if !KSTUFF_KELF_NO_TF
     observe_syscall_armed(KSTUFF_SYSCALL_IOCTL);
     start_syscall_with_dbgregs(regs, dbgregs_for_ioctl);
-#endif
 }
