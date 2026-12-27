@@ -10,58 +10,30 @@ CFLAGS += -Wall -Werror -Os -g0
 # consumers. Without this, editing e.g. src/fpkg/fpkg_profiles.inc silently
 # leaves a stale object linked into kstuff.elf.
 CFLAGS += -MMD -MP
-# 14.xx: build the KELF trap path without ring-0 single-step (the hypervisor never returns a kernel #DB).
-# Fixed at build time: 1 only works on 14.xx, 0 only below it. The other 14.xx switches follow it.
-KSTUFF_KELF_NO_TF ?= 1
-FPKG_FW_14_PLUS ?= $(KSTUFF_KELF_NO_TF)
+# Unified build: embeds both TF (<=13.60) and no-TF (>=14.00) KELF blobs and selects
+# the trap, FPKG, FSELF, and userland paths at runtime based on firmware version.
 FPKG_RESUME_TIMEOUT_US ?= 60000000
 KSTUFF_OBS ?= 0
 KSTUFF_RIK_PROBE ?= 0
 KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
 # Pause after each load marker so klog survives a panic; costs ~7 s per load
 KSTUFF_DIAG_SLOW ?= $(KSTUFF_RIK_PROBE)
-# 14.xx no-TF only: FPKG verifyImage via SblPfs:sx owner poisoning (P1) plus return-address hijack (P2)
-KSTUFF_FPKG_P2 ?= $(KSTUFF_KELF_NO_TF)
-ifneq ($(KSTUFF_FPKG_P2),0)
-ifeq ($(KSTUFF_KELF_NO_TF),0)
-$(error KSTUFF_FPKG_P2 requires KSTUFF_KELF_NO_TF=1)
-endif
-endif
-# 14.xx no-TF only: FSELF authmgr emulation via "auth sm sx" owner poisoning (P3)
-KSTUFF_FSELF_P3 ?= $(KSTUFF_KELF_NO_TF)
-ifneq ($(KSTUFF_FSELF_P3),0)
-ifeq ($(KSTUFF_KELF_NO_TF),0)
-$(error KSTUFF_FSELF_P3 requires KSTUFF_KELF_NO_TF=1)
-endif
-endif
-# Diagnostic P3 variant: FSELF loadSelfSegment/decryptSelfBlock/decryptMultipleSelfBlocks fail in place (no copy, no SAMU)
+# Diagnostic P3 variant (14.xx): FSELF loadSelfSegment/decryptSelfBlock/decryptMultipleSelfBlocks fail in place (no copy, no SAMU)
 KSTUFF_FSELF_P3_DENY ?= 0
-# 14.xx no-TF only: UELF writes P2/P3 event lines ("kstuff-k: ...") straight into the kernel msgbuf; on by default with P2 or P3
-ifneq ($(KSTUFF_FPKG_P2)$(KSTUFF_FSELF_P3),00)
+# 14.xx UELF kernel msgbuf logger ("kstuff-k: ..."); inactive at runtime below 14.00
 KSTUFF_KLOGK ?= 1
-else
-KSTUFF_KLOGK ?= 0
-endif
-ifneq ($(KSTUFF_KLOGK),0)
-ifeq ($(KSTUFF_KELF_NO_TF),0)
-$(error KSTUFF_KLOGK requires KSTUFF_KELF_NO_TF=1)
-endif
-endif
 KSTUFF_FSELF_P3_NOXO ?= 1
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
 CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW)
-ifneq ($(KSTUFF_KELF_NO_TF),0)
-KELF_ASFLAGS := -DKELF_NO_TF
-endif
 
 ifneq ($(KSTUFF_OBS),0)
 ifneq ($(KSTUFF_OBS),1)
 $(error KSTUFF_OBS must be 0 or 1)
 endif
 endif
-ifneq ($(FPKG_FW_14_PLUS),0)
-ifneq ($(FPKG_FW_14_PLUS),1)
-$(error FPKG_FW_14_PLUS must be 0 or 1)
+ifneq ($(KSTUFF_KLOGK),0)
+ifneq ($(KSTUFF_KLOGK),1)
+$(error KSTUFF_KLOGK must be 0 or 1)
 endif
 endif
 
@@ -72,8 +44,8 @@ FORCE:
 
 $(BUILD_CONFIG): FORCE
 	@set -e; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	printf 'KSTUFF_OBS=%s\nFPKG_FW_14_PLUS=%s\nFPKG_RESUME_TIMEOUT_US=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
-		"$(KSTUFF_OBS)" "$(FPKG_FW_14_PLUS)" "$(FPKG_RESUME_TIMEOUT_US)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
+	printf 'PS5_PAYLOAD_SDK=%s\nKSTUFF_OBS=%s\nKSTUFF_KLOGK=%s\nKSTUFF_FSELF_P3_DENY=%s\nKSTUFF_FSELF_P3_NOXO=%s\nKSTUFF_RIK_PROBE=%s\nKSTUFF_DIAG_SKIP_SHELLCORE=%s\nKSTUFF_DIAG_SLOW=%s\nFPKG_RESUME_TIMEOUT_US=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
+		"$(PS5_PAYLOAD_SDK)" "$(KSTUFF_OBS)" "$(KSTUFF_KLOGK)" "$(KSTUFF_FSELF_P3_DENY)" "$(KSTUFF_FSELF_P3_NOXO)" "$(KSTUFF_RIK_PROBE)" "$(KSTUFF_DIAG_SKIP_SHELLCORE)" "$(KSTUFF_DIAG_SLOW)" "$(FPKG_RESUME_TIMEOUT_US)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
  
 SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
@@ -125,13 +97,19 @@ src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
-src/kelf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
-	$(YASM) -f elf64 -g dwarf2 $(KELF_ASFLAGS) $< -o $@
+src/kelf.o: src/kelf.asm src/structs.inc $(BUILD_CONFIG)
+	$(YASM) -f elf64 -g dwarf2 $< -o $@
 
 src/kelf: src/kelf.o
 	$(HOSTCC) -nostdlib -shared $< -o $@
 
-src/blob_embed.o: src/blob_embed.c src/kelf src/uelf/uelf.bin $(BUILD_CONFIG)
+src/kelf_notf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
+	$(YASM) -f elf64 -g dwarf2 -DKELF_NO_TF $< -o $@
+
+src/kelf_notf: src/kelf_notf.o
+	$(HOSTCC) -nostdlib -shared $< -o $@
+
+src/blob_embed.o: src/blob_embed.c src/kelf src/kelf_notf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 src/r0run.o: src/r0run.asm
@@ -275,7 +253,7 @@ src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
 	  $(UELF_OPT) $(UELF_ARCH) -g -Iinclude -iquote $(MODULE) -isystem $(BSD_HDRS) -isystem $(ISA_L)/include \
 	  -nostdinc -nostdlib -mgeneral-regs-only -fno-stack-protector -fPIE -fPIC \
 	  -shared -fvisibility=hidden -ffreestanding src/uelf/crt.o \
-	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DKSTUFF_KELF_NO_TF=$(KSTUFF_KELF_NO_TF) -DKSTUFF_FPKG_P2=$(KSTUFF_FPKG_P2) -DKSTUFF_FSELF_P3=$(KSTUFF_FSELF_P3) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) $(wildcard src/uelf/*.c) \
+	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) $(wildcard src/uelf/*.c) \
 	  $(BEARSSL_LIB) $(ISAL_LIB) \
 	  -o $@ -Wl,-z,max-page-size=4096
 	@# UELF has no TLS, so a stack-protector read of %fs:0x28 faults and hangs the console; some distro compilers enable it by default.
@@ -292,7 +270,7 @@ src/core/end_shim.o: src/core/end_shim.S $(BUILD_CONFIG)
 clean:
 	rm -f $(OBJS) $(FREESTANDING) kstuff.elf
 	find src build -name '*.d' -delete 2>/dev/null || true
-	rm -f src/kelf src/kelf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/structs.inc
+	rm -f src/kelf src/kelf.o src/kelf_notf src/kelf_notf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/structs.inc
 	rm -f src/uelf/uelf src/uelf/uelf.bin src/uelf/crt.o
 	rm -f $(BUILD_CONFIG)
 	rm -rf $(FPKG_BUILD)

@@ -66,20 +66,25 @@ jobs:
           test -f module/BearSSL/src/ssl/ssl_engine.c
           test -f module/isa-l_crypto/include/isa-l_crypto/aes_xts.h
 
-      # The trap path is fixed at build time, so firmware below 14.00 and 14.xx each need their own payload.
-      - name: Build and package payloads
+      - name: Verify observability build
+        run: |
+          make clean
+          make -j"$(nproc)" KSTUFF_OBS=1
+          test -s src/kelf && test -s src/kelf_notf
+          test -s kstuff.elf
+          readelf -h kstuff.elf | grep -q 'ELF64'
+
+      # Single unified payload covering <=13.60 (TF) and 14.xx (no-TF) via runtime firmware gating.
+      - name: Build and package payload
         run: |
           mkdir -p dist
-          build() {
-            make clean
-            make -j"$(nproc)" KSTUFF_KELF_NO_TF="$2"
-            test -s kstuff.elf
-            readelf -h kstuff.elf | grep -q 'ELF64'
-            cp kstuff.elf "dist/$1"
-            (cd dist && sha256sum "$1" > "$1.sha256")
-          }
-          build kstuff.elf 0
-          build kstuff-14xx.elf 1
+          make clean
+          make -j"$(nproc)" KSTUFF_OBS=0
+          test -s src/kelf && test -s src/kelf_notf
+          test -s kstuff.elf
+          readelf -h kstuff.elf | grep -q 'ELF64'
+          cp kstuff.elf dist/kstuff.elf
+          (cd dist && sha256sum kstuff.elf > kstuff.elf.sha256)
 
       - name: Save build artifact
         uses: actions/upload-artifact@v4
@@ -102,8 +107,8 @@ jobs:
           name: kstuff-elf
           path: dist
 
-      - name: Verify downloaded payloads
-        run: cd dist && sha256sum --check kstuff.elf.sha256 kstuff-14xx.elf.sha256
+      - name: Verify downloaded payload
+        run: cd dist && sha256sum --check kstuff.elf.sha256
 
       - name: Attach payloads to release
         env:

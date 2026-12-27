@@ -32,8 +32,8 @@ body:
     id: kstuff_version
     attributes:
       label: kstuff-ng Version / Build
-      description: Release tag (e.g. v1.06) or commit SHA, which file you loaded (kstuff.elf or kstuff-14xx.elf), plus whether you used an official release or a custom build (list any changed Makefile options).
-      placeholder: "e.g. v1.06 kstuff-14xx.elf (official release)"
+      description: Release tag (e.g. v1.06) or commit SHA, plus whether you used an official release or a custom build (list any changed Makefile options).
+      placeholder: "e.g. v1.06 kstuff.elf (official release)"
     validations:
       required: true
 
