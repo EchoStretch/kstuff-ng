@@ -274,12 +274,6 @@ static int derive_staged_fpkg_entry(const struct kstuff_fpkg_plaintext_staging* 
     return fpkg_key_derive(&input, entry);
 }
 
-static void wipe_fpkg_entry(uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE])
-{
-    memset(entry, 0, FPKG_KEYTAB_ENTRY_SIZE);
-    asm volatile("" :: "r"(entry) : "memory");
-}
-
 static uint64_t validate_fpkg_plaintext_staging(
     const struct kstuff_fpkg_plaintext_staging* staging)
 {
@@ -847,7 +841,6 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
             uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE];
             if(derive_staged_fpkg_entry(staging, entry))
                 failed |= 1ull << 11;
-            wipe_fpkg_entry(entry);
         }
         *result = failed;
         return 0;
@@ -871,11 +864,10 @@ int control_fpkg_plaintext_request(uint64_t magic, uint64_t mode,
     }
     if(staging->keyed)
     {
-        // Derived again instead of kept since CHECK, so the shared staging buffer never holds a key.
+        // Derived again, as the validation above runs again: ARM must not depend on CHECK having passed, and this takes microseconds.
         uint8_t entry[FPKG_KEYTAB_ENTRY_SIZE];
         int error = derive_staged_fpkg_entry(staging, entry)
                   ? EINVAL : fpkg_keyed_reserve(td, entry);
-        wipe_fpkg_entry(entry);
         if(error)
         {
             release_fpkg_plaintext_staging(td);

@@ -338,8 +338,8 @@ int main(void)
 
     if(fpkg_supported)
     {
-        unsigned licenses = fpkg_license_repair("");
-        klog_printf("kstuff-ng: license repair added %u\n", licenses);
+        unsigned licenses = fpkg_license_repair();
+        klog_printf("kstuff-ng: license: %u added\n", licenses);
         load_stamp("license repair");
         if(licenses)
             notify("Restored %u missing FPKG license%s. Locked DLC should work now.",

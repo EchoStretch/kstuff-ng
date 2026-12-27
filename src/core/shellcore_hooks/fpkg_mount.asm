@@ -360,10 +360,7 @@ fpkg_mount_hook:
     xor r8d, r8d                   ; protocol abort, no mount result
     call fpkg_clear
     test r15d, FPKG_HOOK_UNPROVEN_BIT
-    jz .abort_claimed
-    and r15d, FPKG_HOOK_SCOPE_BIT
-    jmp .call_original
-.abort_claimed:
+    jnz .call_original
     and r15d, (FPKG_HOOK_SCOPE_BIT | FPKG_HOOK_PLAINTEXT_BIT)
 
 .fail_claimed:

@@ -199,7 +199,8 @@ modules:
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
 kstuff.elf: $(BEARSSL_LIB)
-src/fpkg/fpkg_license.o: CPPFLAGS += -iquote $(MODULE)
+# private: otherwise $(BUILD_CONFIG) could record this flag and force a rebuild.
+src/fpkg/fpkg_license.o: private CPPFLAGS += -iquote $(MODULE)
 src/fpkg/fpkg_license.o: | modules
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
                 -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \

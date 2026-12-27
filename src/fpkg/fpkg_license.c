@@ -13,6 +13,9 @@
 #include "fpkg_license.h"
 #include "sha3_256.h"
 
+/* Licenses stay on the internal drive wherever the package is. */
+#define LICENSE_DIR "/user/license"
+
 enum {
     HASH_SIZE = 32,
     CONTENT_ID_SIZE = 36,
@@ -185,40 +188,31 @@ static int package_read_fake_rif(const struct package* pkg, uint8_t rif[RIF_SIZE
     return -1;
 }
 
-/* Leaves room for extra bytes after the content. */
+/* Leaves room for extra bytes after the content.  Returns 1 if there is no such
+ * file and -1 on any other error; the caller frees out->data in every case. */
 static int read_file(const char* path, size_t max, size_t extra, struct buffer* out)
 {
     struct stat st;
+    int result = -1;
     int fd = open(path, O_RDONLY);
     if(fd < 0)
-        return -1;
-    out->data = NULL;
-    if(!fstat(fd, &st) && st.st_size >= 0 && (uint64_t)st.st_size <= max)
+        return errno == ENOENT ? 1 : -1;
+    if(!fstat(fd, &st) && (uint64_t)st.st_size <= max)
     {
         out->size = (size_t)st.st_size;
         out->data = malloc(out->size + extra);
-        if(out->data && read_at(fd, 0, out->data, out->size))
-        {
-            free(out->data);
-            out->data = NULL;
-        }
-        if(!out->data)
-            errno = EIO;
+        if(out->data)
+            result = read_at(fd, 0, out->data, out->size);
     }
-    else
-        errno = EINVAL;
-    int error = errno;
     close(fd);
-    errno = error;
-    return out->data ? 0 : -1;
+    return result;
 }
 
 /* Replaces the file in one step, so a crash leaves the old or the new one.
  * Syncing the directory keeps a later replacement from reaching the disk first. */
-static int write_file(const char* dir, const char* path, const struct buffer* content)
+static int write_file(const char* path, const struct buffer* content)
 {
-    char tmp[PATH_SIZE];
-    snprintf(tmp, sizeof(tmp), "%s/kstuff.tmp", dir);
+    static const char tmp[] = LICENSE_DIR "/kstuff.tmp";
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0770);
     if(fd < 0)
         return -1;
@@ -237,7 +231,7 @@ static int write_file(const char* dir, const char* path, const struct buffer* co
         unlink(tmp);
         return -1;
     }
-    fd = open(dir, O_RDONLY | O_DIRECTORY);
+    fd = open(LICENSE_DIR, O_RDONLY | O_DIRECTORY);
     if(fd >= 0)
     {
         fsync(fd);
@@ -295,11 +289,11 @@ static void index_append(struct buffer* index, const char* label, uint64_t offse
 }
 
 /* Returns 1 if the package's license was added, 0 if there is nothing to do. */
-static int repair_package(const char* license_dir, const char* path)
+static int repair_package(const char* path)
 {
     const size_t index_max = INDEX_HEADER_SIZE + (size_t)INDEX_MAX_ENTRIES * INDEX_ENTRY_SIZE;
     const size_t store_max = (size_t)(INDEX_MAX_ENTRIES + 1) * RIF_SIZE;
-    char index_path[PATH_SIZE], store_path[PATH_SIZE];
+    char index_path[64], store_path[64];
     struct buffer index = {0}, store = {0};
     struct package pkg;
     uint8_t rif[RIF_SIZE];
@@ -308,17 +302,17 @@ static int repair_package(const char* license_dir, const char* path)
     if(package_open(&pkg, path))
         return 0;
     const char* label = pkg.content_id + LABEL_OFFSET;
-    snprintf(index_path, sizeof(index_path), "%s/fake%.*s.idx", license_dir, SERVICE_SIZE, pkg.content_id);
-    snprintf(store_path, sizeof(store_path), "%s/fake%.*s.rif", license_dir, SERVICE_SIZE, pkg.content_id);
+    snprintf(index_path, sizeof(index_path), LICENSE_DIR "/fake%.*s.idx", SERVICE_SIZE, pkg.content_id);
+    snprintf(store_path, sizeof(store_path), LICENSE_DIR "/fake%.*s.rif", SERVICE_SIZE, pkg.content_id);
 
-    int have_index = !read_file(index_path, index_max, INDEX_ENTRY_SIZE, &index);
-    const int index_missing = !have_index && errno == ENOENT;
-    if(have_index && index_valid(&index, pkg.content_id) && index_contains(&index, label))
+    const int index_error = read_file(index_path, index_max, INDEX_ENTRY_SIZE, &index);
+    const int index_usable = !index_error && index_valid(&index, pkg.content_id);
+    if(index_usable && index_contains(&index, label))
         goto out;
     if(package_read_fake_rif(&pkg, rif))
         goto out;
 
-    if(index_missing)
+    if(index_error > 0)
     {
         /* Nothing refers to a store without an index, so start over. */
         index.data = malloc(INDEX_HEADER_SIZE + INDEX_ENTRY_SIZE);
@@ -329,7 +323,7 @@ static int repair_package(const char* license_dir, const char* path)
         index.data[8] = 1;
         header_init(&store, RIF_SIZE, "rifa", SERVICE_FIELD_STORE, pkg.content_id);
     }
-    else if(!have_index || !index_valid(&index, pkg.content_id)
+    else if(!index_usable
          || read_file(store_path, store_max, RIF_SIZE, &store)
          || !store_valid(&store, pkg.content_id))
     {
@@ -342,7 +336,7 @@ static int repair_package(const char* license_dir, const char* path)
     memcpy(store.data + store.size, rif, RIF_SIZE);
     store.size += RIF_SIZE;
     /* The index goes last, so it never names a license that is not there. */
-    if(write_file(license_dir, store_path, &store) || write_file(license_dir, index_path, &index))
+    if(write_file(store_path, &store) || write_file(index_path, &index))
     {
         klog_printf("kstuff-ng: license: cannot add %s (errno %d)\n", pkg.content_id, errno);
         goto out;
@@ -357,42 +351,38 @@ out:
     return result;
 }
 
-/* Visits dir/<name>/file, with one more directory level for each depth. */
-static unsigned repair_tree(const char* license_dir, const char* dir, const char* file, unsigned depth)
+/* Repairs every package named file that is depth directories below dir. */
+static unsigned repair_tree(const char* dir, const char* file, unsigned depth)
 {
+    char path[PATH_SIZE];
     unsigned added = 0;
+    if(!depth)
+    {
+        snprintf(path, sizeof(path), "%s/%s", dir, file);
+        return (unsigned)repair_package(path);
+    }
     DIR* handle = opendir(dir);
     if(!handle)
         return 0;
     for(struct dirent* entry; (entry = readdir(handle));)
     {
-        char path[PATH_SIZE];
         if(entry->d_name[0] == '.')
             continue;
-        int size = snprintf(path, sizeof(path), "%s/%s%s%s", dir, entry->d_name,
-                            depth ? "" : "/", depth ? "" : file);
-        if(size < 0 || (size_t)size >= sizeof(path))
-            continue;
-        added += depth ? repair_tree(license_dir, path, file, depth - 1)
-                       : (unsigned)repair_package(license_dir, path);
+        snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
+        added += repair_tree(path, file, depth - 1);
     }
     closedir(handle);
     return added;
 }
 
-unsigned fpkg_license_repair(const char* root)
+unsigned fpkg_license_repair(void)
 {
-    /* Licenses stay on the internal drive wherever the package is. */
-    static const char* const storages[] = {"/user", "/mnt/ext0/user", "/mnt/ext1/user"};
-    char license_dir[PATH_SIZE / 2], dir[PATH_SIZE / 2];
     unsigned added = 0;
-    snprintf(license_dir, sizeof(license_dir), "%s/user/license", root);
-    for(size_t i = 0; i < sizeof(storages) / sizeof(*storages); i++)
-    {
-        snprintf(dir, sizeof(dir), "%s%s/app", root, storages[i]);
-        added += repair_tree(license_dir, dir, "app.pkg", 0);
-        snprintf(dir, sizeof(dir), "%s%s/addcont", root, storages[i]);
-        added += repair_tree(license_dir, dir, "ac.pkg", 1);
-    }
+    added += repair_tree("/user/app", "app.pkg", 1);
+    added += repair_tree("/user/addcont", "ac.pkg", 2);
+    added += repair_tree("/mnt/ext0/user/app", "app.pkg", 1);
+    added += repair_tree("/mnt/ext0/user/addcont", "ac.pkg", 2);
+    added += repair_tree("/mnt/ext1/user/app", "app.pkg", 1);
+    added += repair_tree("/mnt/ext1/user/addcont", "ac.pkg", 2);
     return added;
 }

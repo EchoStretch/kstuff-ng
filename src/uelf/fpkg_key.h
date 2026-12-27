@@ -12,6 +12,6 @@ struct fpkg_key_input {
  * pfs_derive_fake_keys can, unless the caller already holds a window. */
 
 /* 0 and a table entry, or -1 when the package does not use the default passcode,
- * or when the FPU or a hash failed. entry is written only on success. Wipes its
- * own temporaries; the caller wipes entry. */
+ * or when the FPU or a hash failed. entry is written only on success. Nothing
+ * here is secret: the package itself holds everything the key is made from. */
 int fpkg_key_derive(const struct fpkg_key_input* input, uint8_t entry[64]);

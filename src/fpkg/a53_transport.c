@@ -2793,7 +2793,8 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                                  uint64_t worker_nonce) {
     enum { INVALID_WORKER_IDLE_MS = 500 };
     int bad_worker_idle = 0;
-    /* Each round takes longer than 1 ms, so the clock ends the wait. */
+    /* The clock ends the wait. The rounds, each longer than 1 ms, are only
+     * counted in case it cannot be read. */
     const uint64_t end = alias_1423_now_ms() + A53_ALIAS_REPLY_LIMIT_MS;
     for (uint32_t round = 0; round < A53_ALIAS_REPLY_LIMIT_MS &&
                              alias_1423_now_ms() < end; ++round) {

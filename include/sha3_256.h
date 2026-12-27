@@ -8,7 +8,8 @@ enum {
     SHA3_256_DIGEST_SIZE = 32,
 };
 
-static inline void keccak_f1600(uint64_t a[25])
+/* noinline: at -O3 every call site would otherwise get its own unrolled copy. */
+__attribute__((noinline)) static void keccak_f1600(uint64_t a[25])
 {
     static const uint64_t round_constants[24] = {
         0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
@@ -76,8 +77,4 @@ static inline void sha3_256(uint8_t out[SHA3_256_DIGEST_SIZE], const uint8_t* da
     bytes[SHA3_256_RATE - 1] ^= 0x80;
     keccak_f1600(state);
     memcpy(out, state, SHA3_256_DIGEST_SIZE);
-    /* The permutation can be inverted, so a leftover state gives the input
-     * back.  The barrier keeps the compiler from dropping this memset. */
-    memset(state, 0, sizeof(state));
-    asm volatile("" :: "r"(state) : "memory");
 }
