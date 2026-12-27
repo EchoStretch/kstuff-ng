@@ -2720,6 +2720,14 @@ enum {
     ALIAS_1423_PAYLOAD_OFF = 0x4068U,
 };
 
+#ifndef KSTUFF_ALIAS_RACE_COPY_SIZE
+#define KSTUFF_ALIAS_RACE_COPY_SIZE 0x171140ULL
+#endif
+
+_Static_assert(KSTUFF_ALIAS_RACE_COPY_SIZE >= 0x2000ULL &&
+               KSTUFF_ALIAS_RACE_COPY_SIZE <= 0x171140ULL,
+               "alias-1423 race copy window size");
+
 static uint64_t alias_1423_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
@@ -2892,8 +2900,9 @@ static int a53_transport_alias_send_1423(const void *request,
                     break;
                 }
             } while (alias_1423_now_ms() < end);
-            klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms\n",
-                        consumed, (unsigned long)consumed_ms, writes, spin_ms);
+            klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms, copy=0x%x\n",
+                        consumed, (unsigned long)consumed_ms, writes, spin_ms,
+                        (unsigned)KSTUFF_ALIAS_RACE_COPY_SIZE);
         }
         /* The A53 writes its reply header last. With state bit 0x10 set,
          * kevent is suppressed, so wait for a valid reply after a spin timeout
@@ -3014,11 +3023,12 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     if (alias_1423_mdsr_state(&state) != 0)
         return -1;
     /* Command 1 must give the host time to start spinning on 0x4044 before
-     * the command-2 response builder reads that word. Copy the loaded A53
-     * image (0x171140 bytes, landing in the safe gap at 0x88271140 instead
-     * of the old 0x8000-byte copy, which lost the race under load. */
+     * the command-2 response builder reads that word. The default stays at
+     * upstream's 0x171140. On PS5 14.42, an opt-in 0xC0000 survived repeated
+     * S3 cycles while 0x80000 installed but broke wake. Keep the safe landing
+     * at 0x88271140 and do not lower the default without per-firmware S3 stress. */
     const uint64_t offset = (0x88100000ULL - state.ds_va);
-    const uint64_t last = 0x171140ULL;
+    const uint64_t last = KSTUFF_ALIAS_RACE_COPY_SIZE;
     scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
     if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
         kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
