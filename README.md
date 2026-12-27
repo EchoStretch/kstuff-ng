@@ -189,6 +189,11 @@ The output is **`kstuff.elf`** in the repository root, built for 14.xx unless yo
 | `KSTUFF_FSELF_P3_NOXO` | `1` | Keeps fake-signed modules off the execute-only path. |
 | `FPKG_A53_LD` | SDK `clang -fuse-ld=lld -Wl,--image-base=0` | Linker for the A53 FPKG worker. |
 | `FPKG_RESUME_TIMEOUT_US` | `60000000` | Sets the compiled FPKG resume timeout in microseconds. |
+| `KSTUFF_DIAG_STDOUT` | `0` | Set to `1` to mirror `klog_printf` to stdout (visible on the elfldr TCP connection at port 9021). When enabled, file logging is disabled. |
+| `KSTUFF_DIAG_TEXTDUMP` | `0` | Set to `1` to read kernel text through the direct-map physical alias and stream to the host. |
+| `KSTUFF_DIAG_MARKERS` | `0` | Set to `1` to write diagnostic markers from KELF/UELF into `shared_area.diag_marker`. |
+| `KSTUFF_DIAG_RETAIL_PROBE` | `0` | Set to `1` to arm SblPfs:sx on every FPKG nmount and log verifyImage sx return state. |
+| `KELF_LD` | `$(HOSTCC)` | Linker for the kelf shared object. |
 
 ```sh
 # Initialize missing crypto submodules.
@@ -197,11 +202,29 @@ make modules
 # Build with observation counters.
 make -j"$(nproc)" KSTUFF_OBS=1
 
+# Build with stdout diagnostics (live log on elfldr TCP port 9021).
+make -j"$(nproc)" KSTUFF_DIAG_STDOUT=1
+
+# Default build tees klog output to /data/kstuff_p3.log (persistent file log).
+# No extra flags needed — this is the default when KSTUFF_DIAG_STDOUT=0.
+make -j"$(nproc)"
+
 # Remove generated build outputs.
 make clean
 ```
 
 The NG build uses the root Makefile. The older kstuff-lite build script and debug-reader instructions do not apply to this repository.
+
+### Logging modes
+
+Two mutually-exclusive logging backends control where `klog_printf` output goes:
+
+| Build flag | Backend | Output |
+|---|---|---|
+| _(default)_ | `fpkglog_printf` | Kernel log **+** `/data/kstuff_p3.log` (timestamped, survives reboots via ShadowMount+ log rotation) |
+| `KSTUFF_DIAG_STDOUT=1` | `diag_klog_printf` | stdout (visible on the elfldr TCP connection at port 9021 — connect with `nc` or `telnet`) |
+
+The P3 file logger (`/data/kstuff_p3.log`) is the default.  Use `KSTUFF_DIAG_STDOUT=1` when you need real-time output during development or crash diagnosis.
 
 </details>
 
