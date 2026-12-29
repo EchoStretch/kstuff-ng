@@ -510,6 +510,54 @@ static uint64_t rop_kfncall(uint64_t fn, const uint64_t* args)
     return regs.rax;
 }
 
+static int restore_allowed_affinity_subset(int tid, const uint8_t target[16],
+                                           uint64_t *allowed_lo_out,
+                                           int *last_err_out)
+{
+    uint8_t allowed[16] = {0};
+    int ok_count = 0;
+    int last_err = 0;
+
+    for(int bit = 0; bit < (int)(sizeof(allowed) * 8); bit++)
+    {
+        if(!(target[bit / 8] & (1u << (bit % 8))))
+            continue;
+        uint8_t cand[16] = {0};
+        cand[bit / 8] = (uint8_t)(1u << (bit % 8));
+        errno = 0;
+        if(cpuset_setaffinity(3, 1, tid, sizeof(cand), (void*)cand) == 0)
+        {
+            allowed[bit / 8] |= cand[bit / 8];
+            ok_count++;
+        }
+        else
+        {
+            last_err = errno;
+        }
+    }
+
+    if(allowed_lo_out)
+        memcpy(allowed_lo_out, allowed, sizeof(*allowed_lo_out));
+
+    if(ok_count == 0)
+    {
+        if(last_err_out)
+            *last_err_out = last_err;
+        return -1;
+    }
+
+    if(ok_count == 1)
+        return 0;
+
+    errno = 0;
+    if(cpuset_setaffinity(3, 1, tid, sizeof(allowed), (void*)allowed) == 0)
+        return 0;
+
+    if(last_err_out)
+        *last_err_out = errno;
+    return -1;
+}
+
 void r0gdb_restore_affinity(void)
 {
     if(!have_og_affinity)
@@ -518,11 +566,18 @@ void r0gdb_restore_affinity(void)
     errno = 0;
     if(cpuset_setaffinity(3, 1, tid, sizeof(og_affinity), (void*)og_affinity) != 0)
     {
-        uint64_t mask_lo = 0;
-        memcpy(&mask_lo, og_affinity, sizeof(mask_lo));
-        klog_printf("kstuff-ng: r0gdb_restore_affinity failed (tid=%d mask=0x%lx err=%d)\n",
-            tid, (unsigned long)mask_lo, errno);
-        return;
+        int direct_err = errno;
+        uint64_t allowed_lo = 0;
+        int fb_err = 0;
+        if(restore_allowed_affinity_subset(tid, og_affinity, &allowed_lo, &fb_err) != 0)
+        {
+            uint64_t mask_lo = 0;
+            memcpy(&mask_lo, og_affinity, sizeof(mask_lo));
+            klog_printf("kstuff-ng: r0gdb_restore_affinity failed (tid=%d mask=0x%lx err=%d allowed=0x%lx fb_err=%d)\n",
+                tid, (unsigned long)mask_lo, direct_err,
+                (unsigned long)allowed_lo, fb_err);
+            return;
+        }
     }
     have_og_affinity = 0;
 }
