@@ -62,6 +62,8 @@ int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
 int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
                                   void *out, uint32_t size);
 int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no);
+int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
+                                     uint64_t copy_len);
 int a53_transport_alias_invoke_worker_1423(
     const void *records, uint32_t count, const void *snapshot,
     uint32_t snapshot_size, uint64_t nonce,

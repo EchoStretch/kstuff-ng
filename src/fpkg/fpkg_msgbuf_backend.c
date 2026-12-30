@@ -257,6 +257,20 @@ static int alias_1423_upload_worker(
     return 0;
 }
 
+/* Start fast on attempt 1 (0x20000 = ~230 ms) and escalate through 0x60000 up
+ * to KSTUFF_ALIAS_RACE_COPY_SIZE (default 0x171140) on retry under load. */
+static uint64_t alias_1423_race_copy_size(unsigned attempt) {
+    static const uint64_t sizes[3] = {
+        0x20000ULL,
+        0x60000ULL,
+        KSTUFF_ALIAS_RACE_COPY_SIZE,
+    };
+    const uint64_t size = attempt <= 1U ? sizes[0]
+                        : attempt == 2U ? sizes[1] : sizes[2];
+    return size > KSTUFF_ALIAS_RACE_COPY_SIZE
+         ? KSTUFF_ALIAS_RACE_COPY_SIZE : size;
+}
+
 /* Race L2[0x1C9] (exec alias) and L2[0x1CC] (cacheable dispatch alias),
  * then verify both descriptors from one 4 KiB read before racing the gate. */
 static int alias_1423_install_aliases(void) {
@@ -280,15 +294,18 @@ static int alias_1423_install_aliases(void) {
     int exec_ok = 0, disp_ok = 0;
     for (unsigned attempt = 1;
          attempt <= 3 && !(exec_ok && disp_ok); attempt++) {
+        const uint64_t copy_len = alias_1423_race_copy_size(attempt);
         if (!exec_ok &&
-            a53_transport_alias_race_1423(ALIAS_1423_T_EXEC,
-                                          (uint32_t)ALIAS_1423_EXEC_DESC) != 0) {
+            a53_transport_alias_race_1423_ex(ALIAS_1423_T_EXEC,
+                                             (uint32_t)ALIAS_1423_EXEC_DESC,
+                                             copy_len) != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 exec alias race failed\n");
             return -1;
         }
         if (!disp_ok &&
-            a53_transport_alias_race_1423(ALIAS_1423_T_L2_DISP,
-                                          (uint32_t)ALIAS_1423_L2_DISP_DESC) != 0) {
+            a53_transport_alias_race_1423_ex(ALIAS_1423_T_L2_DISP,
+                                             (uint32_t)ALIAS_1423_L2_DISP_DESC,
+                                             copy_len) != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch alias race failed\n");
             return -1;
         }
@@ -326,8 +343,9 @@ static int alias_1423_install_aliases(void) {
 static int alias_1423_install_gate(void) {
     uint32_t gate[6] = {0};
     for (unsigned attempt = 1; attempt <= 3; attempt++) {
-        if (a53_transport_alias_race_1423(ALIAS_1423_T_GATE,
-                                          (uint32_t)ALIAS_1423_EXEC_VA) != 0) {
+        if (a53_transport_alias_race_1423_ex(
+                ALIAS_1423_T_GATE, (uint32_t)ALIAS_1423_EXEC_VA,
+                alias_1423_race_copy_size(attempt)) != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch gate race failed\n");
             return -1;
         }

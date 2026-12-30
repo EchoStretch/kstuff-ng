@@ -2836,6 +2836,7 @@ static int a53_transport_alias_send_1423(const void *request,
                                          uint32_t request_size,
                                          uint32_t spin_off, uint32_t spin_val,
                                          uint32_t spin_ms,
+                                         uint64_t spin_copy_len,
                                          uint32_t polled_text,
                                          uint64_t worker_nonce) {
     uint64_t started = sceKernelReadTsc();
@@ -2938,7 +2939,7 @@ static int a53_transport_alias_send_1423(const void *request,
             } while (alias_1423_now_ms() < end);
             klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms, copy=0x%x\n",
                         consumed, (unsigned long)consumed_ms, writes, spin_ms,
-                        (unsigned)KSTUFF_ALIAS_RACE_COPY_SIZE);
+                        (unsigned)spin_copy_len);
         }
         /* The A53 writes its reply header last. With state bit 0x10 set,
          * kevent is suppressed, so wait for a valid reply after a spin timeout
@@ -3018,7 +3019,7 @@ int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
         packet.command.common.self_size = sizeof(packet.command);
         packet.command.common.total_size = sizeof(packet.command);
         packet.command.common.type = SDBGP_GET_MSGBUF;
-        if (a53_transport_alias_send_1423(&packet, sizeof(packet), 0, 0, 0,
+        if (a53_transport_alias_send_1423(&packet, sizeof(packet), 0, 0, 0, 0,
                                           (uint32_t)delta, 0) != 0 ||
             a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, prefix,
                                              sizeof(prefix)) != 0)
@@ -3042,7 +3043,13 @@ restore:
     return result;
 }
 
-int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
+int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
+                                     uint64_t copy_len) {
+    enum {
+        ALIAS_1423_RACE_COPY_MIN = 0x8000ULL,
+        ALIAS_1423_RACE_COPY_MAX = 0x171140ULL,
+    };
+    const uint64_t last = copy_len ? copy_len : KSTUFF_ALIAS_RACE_COPY_SIZE;
     struct msgbuf_mdsr_state state;
     uint8_t request[0x80];
     struct deci5s_cmd_hdr *header = (struct deci5s_cmd_hdr *)request;
@@ -3054,17 +3061,15 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     uint64_t obs_offset, obs_size, obs_last;
     int result = -1;
     if (!g_initialized || target_va < 0x78004040ULL ||
-        target_va - 0x78004040ULL > 0xffffffffULL)
+        target_va - 0x78004040ULL > 0xffffffffULL ||
+        last < ALIAS_1423_RACE_COPY_MIN || last > ALIAS_1423_RACE_COPY_MAX)
         return -1;
     if (alias_1423_mdsr_state(&state) != 0)
         return -1;
-    /* Command 1 must give the host time to start spinning on 0x4044 before
-     * the command-2 response builder reads that word. The default stays at
-     * upstream's 0x171140. On PS5 14.42, an opt-in 0xC0000 survived repeated
-     * S3 cycles while 0x80000 installed but broke wake. Keep the safe landing
-     * at 0x88271140 and do not lower the default without per-firmware S3 stress. */
+    /* Command 1 gives the host time to spin on 0x4044 before the command-2
+     * response builder reads that word. Callers start at 0x20000 (~230 ms)
+     * and escalate up to KSTUFF_ALIAS_RACE_COPY_SIZE (default 0x171140) on retry. */
     const uint64_t offset = (0x88100000ULL - state.ds_va);
-    const uint64_t last = KSTUFF_ALIAS_RACE_COPY_SIZE;
     scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
     if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
         kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
@@ -3086,7 +3091,7 @@ int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
     cmd2->common.command_no = command_no;
     result = a53_transport_alias_send_1423(
         request, sizeof(request), 0x4044U,
-        (uint32_t)(target_va - 0x78004040ULL), 8000U, 0, 0);
+        (uint32_t)(target_va - 0x78004040ULL), 8000U, last, 0, 0);
     load_stamp("a53 alias race finished");
 restore:
     if (msgbuf_mdsr_restore(&state) != 0) {
@@ -3096,6 +3101,11 @@ restore:
         return -1;
     }
     return result;
+}
+
+int a53_transport_alias_race_1423(uint64_t target_va, uint32_t command_no) {
+    return a53_transport_alias_race_1423_ex(target_va, command_no,
+                                            KSTUFF_ALIAS_RACE_COPY_SIZE);
 }
 
 int a53_transport_alias_invoke_worker_1423(
@@ -3128,7 +3138,7 @@ int a53_transport_alias_invoke_worker_1423(
     memcpy(plan + 12, &count32, sizeof(count32));
     memcpy(plan + 0x10U, records, count * sizeof(struct fpkg_bootstrap_record));
     memcpy(plan + RESTORE_OFF, snapshot, snapshot_size);
-    if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0, 0,
+    if (a53_transport_alias_send_1423(request, REQ_SIZE, 0, 0, 0, 0, 0,
                                       nonce) != 0)
         goto out;
     load_stamp("a53 alias worker finished");
