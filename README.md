@@ -82,6 +82,7 @@ The **unified build declares firmware support from 1.00 to 14.42** in a single `
 | **Console types** | Retail, DevKit, and TestKit paths are present. |
 | **Retail 1.05, 1.10, 1.11, 1.13** | The current source disables the FPKG/resume manager on these versions because their retail ShellCore hook sites are absent. Core firmware recognition alone does not imply FPKG availability. |
 | **14.xx** | 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Selected automatically at runtime by the single unified `kstuff.elf` payload. 14.00 and 14.10 have had the most testing. |
+| **Encrypted PS5 FPKGs** | Retail 14.00 to 14.42, for packages built with the default all-zero passcode. Only 14.00 has been tested on a console. Other packages and firmware versions are unaffected. |
 
 <details>
 <summary><strong>Developer note: 14.xx FPKG tables</strong></summary>
@@ -207,6 +208,7 @@ The NG build uses the root Makefile. The older kstuff-lite build script and debu
 | **`ps5-kstuff is already loaded`** | The payload detected an existing kstuff instance and refused to initialize again. Check whether your startup workflow already loads it. |
 | **`your firmware is not supported`** | Check the release range and exact firmware/console combination. The message can identify the core or ShellCore stage. |
 | **`FPKG patch installation failed. FPKG is disabled.`** | FPKG readiness was not established. Save the accompanying `kstuff-ng: fpkg:` logs and report the installation stage and result. |
+| **DLC stays locked** | An FPKG installed without kstuff loaded is missing its license. On firmware with FPKG support, kstuff adds missing licenses each time it loads. If it is already running, restart the console and load it again. If the DLC is still locked, attach the `kstuff-ng: license:` logs. |
 | **`app.db patch failed`** | Capture the SQLite error text along with the payload version and the preceding initialization logs. |
 | **Problems after rest mode** | Include whether the failure occurred during suspend, resume, or the next app launch, and attach the `kstuff-ng: fpkg-resume:` logs if available. |
 

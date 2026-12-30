@@ -11,7 +11,7 @@ BITS 64
 
 %define FPKG_CONTROL_SYSCALL              0x700000027
 %define FPKG_CONTROL_MAGIC                0x505052504C41494E
-%define FPKG_CONTROL_VERSION              8
+%define FPKG_CONTROL_VERSION              9
 %define FPKG_CONTROL_CLEAR                0
 %define FPKG_CONTROL_BEGIN                1
 %define FPKG_CONTROL_WRITE                2
@@ -27,11 +27,38 @@ BITS 64
 %define FPKG_SCOPE_FPKG_UNMOUNT           4
 %define FPKG_HOOK_SCOPE_BIT               0x100
 %define FPKG_HOOK_PLAINTEXT_BIT           0x200
+; Encrypted package whose passcode CHECK has not confirmed yet.  While set,
+; every failure takes the stock path; without it, a claimed package fails.
+%define FPKG_HOOK_UNPROVEN_SHIFT          10
+%define FPKG_HOOK_UNPROVEN_BIT            (1 << FPKG_HOOK_UNPROVEN_SHIFT)
 
 %define FPKG_FIH_SIZE                     0x1000
 %define FPKG_SUPERBLOCK_SIZE              0x5A0
-%define FPKG_STAGING_SIZE                 (FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE)
-%define FPKG_STACK_SIZE                   0x15B8
+%define FPKG_CONTENT_ID_SIZE              0x30
+%define FPKG_VERIFIER_SIZE                0x20
+; Stack buffer in the order of struct kstuff_fpkg_plaintext_staging, then the
+; hook's own CNT scratch and three locals.
+%define FPKG_CONTENT_ID                   (FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SIZE)
+%define FPKG_VERIFIER                     (FPKG_CONTENT_ID + FPKG_CONTENT_ID_SIZE)
+%define FPKG_STAGING_SIZE                 (FPKG_VERIFIER + FPKG_VERIFIER_SIZE)
+%define FPKG_CNT_BUFFER                   FPKG_STAGING_SIZE
+%define FPKG_CNT_HEADER_SIZE              0x70
+%define FPKG_CNT_POSITION                 (FPKG_CNT_BUFFER + FPKG_CNT_HEADER_SIZE)
+%define FPKG_ENTRY_POSITION               (FPKG_CNT_POSITION + 8)
+%define FPKG_ENTRIES_LEFT                 (FPKG_ENTRY_POSITION + 8)
+%define FPKG_STACK_SIZE                   (FPKG_ENTRIES_LEFT + 8)
+
+%define FPKG_FIH_SIGNED_OFFSET            0x05
+%define FPKG_FIH_CNT_OFFSET               0x58
+; The CNT is big endian.
+%define FPKG_CNT_ENTRY_COUNT              0x10
+%define FPKG_CNT_ENTRY_TABLE              0x18
+%define FPKG_CNT_CONTENT_ID               0x40
+%define FPKG_CNT_ENTRY_SIZE               0x20
+%define FPKG_CNT_ENTRY_KEYS_BE            0x10000000
+; Bounds the reads a malformed table can cause; ENTRY_KEYS comes second.
+%define FPKG_CNT_MAX_ENTRIES              0x400
+%define FPKG_ENTRY_KEYS_VERIFIER          0x40
 
 %define FPKG_OPT_STAGE1_IMAGE             0x00
 %define FPKG_OPT_STAGE1_SUPERBLOCK_OFFSET 0x20
@@ -135,31 +162,39 @@ fpkg_mount_hook:
     mov edx, 4                     ; outer superblock snapshot read
     call fpkg_trace
 
-    mov edi, ebx
-    CALL_ABS_PLACEHOLDER FPKG_CLOSE_TARGET_PLACEHOLDER
-
     ; Avoid invoking the comparatively expensive control protocol for native
     ; packages. Full structural validation is performed again by kstuff CHECK.
     cmp dword [rsp], 0x4849467F     ; "\x7fFIH"
-    jne .call_original
+    jne .close_and_call_original
     cmp word [rsp + FPKG_FIH_SIZE + FPKG_SUPERBLOCK_MODE_OFFSET], FPKG_MODE_NATIVE_ENCRYPTED
-    jne .call_original
+    jne .close_and_call_original
     mov rax, 0x4E49414C50525050     ; "PPRPLAIN" in memory byte order
     cmp [rsp + FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SEED_OFFSET], rax
-    jne .call_original
+    jne .encrypted
     mov rax, 0x21485455414F4E2D     ; "-NOAUTH!" in memory byte order
     cmp [rsp + FPKG_FIH_SIZE + FPKG_SUPERBLOCK_SEED_OFFSET + 8], rax
-    jne .call_original
+    jne .encrypted
 
+    call fpkg_close
     mov edx, 5                     ; plaintext/no-auth marker accepted
     call fpkg_trace
     or r15d, FPKG_HOOK_PLAINTEXT_BIT
+    jmp .begin
 
-    ; BEGIN(version=8)
+.encrypted:
+    ; PSN packages have 0x80 here and always keep the stock path.
+    cmp byte [rsp + FPKG_FIH_SIGNED_OFFSET], 0
+    jne .close_and_call_original
+    or r15d, FPKG_HOOK_UNPROVEN_BIT
+
+    ; BEGIN(version, keyed).  For an encrypted package it comes before the CNT
+    ; reads, so a console without the A53 key hook does nothing extra.
+.begin:
     mov esi, FPKG_CONTROL_BEGIN
     mov edx, FPKG_CONTROL_VERSION
     xor r10d, r10d
-    xor r8d, r8d
+    mov r8d, r15d
+    shr r8d, FPKG_HOOK_UNPROVEN_SHIFT
     xor r9d, r9d
     call fpkg_control
     jc .retry_begin
@@ -174,18 +209,96 @@ fpkg_mount_hook:
     mov esi, FPKG_CONTROL_BEGIN
     mov edx, FPKG_CONTROL_VERSION
     xor r10d, r10d
-    xor r8d, r8d
+    mov r8d, r15d
+    shr r8d, FPKG_HOOK_UNPROVEN_SHIFT
     xor r9d, r9d
     call fpkg_control
-    jc .fail_plaintext
+    jc .begin_failed
     test rax, rax
-    jnz .fail_plaintext
+    jz .begin_ready
+.begin_failed:
+    test r15d, FPKG_HOOK_UNPROVEN_BIT
+    jz .fail_claimed
+    jmp .close_and_call_original
 
 .begin_ready:
     or r15d, 1
     mov edx, 6                     ; staging ownership acquired
     call fpkg_trace
 
+    ; A plaintext package sends no key fields.
+    lea rdi, [rsp + FPKG_CONTENT_ID]
+    mov ecx, (FPKG_CONTENT_ID_SIZE + FPKG_VERIFIER_SIZE) / 8
+    xor eax, eax
+    rep stosq
+    test r15d, FPKG_HOOK_UNPROVEN_BIT
+    jz .write_staging
+
+    ; Content id and passcode verifier from the CNT.  Its offset is held below
+    ; 2^40, so adding 32-bit fields from the file cannot wrap or go negative.
+    mov rcx, [rsp + FPKG_FIH_CNT_OFFSET]
+    mov [rsp + FPKG_CNT_POSITION], rcx
+    mov rax, rcx
+    shr rax, 40
+    jnz .key_fields_failed
+    mov edi, ebx
+    lea rsi, [rsp + FPKG_CNT_BUFFER]
+    mov edx, FPKG_CNT_HEADER_SIZE
+    call .pread_exact
+    test eax, eax
+    jnz .key_fields_failed
+    cmp dword [rsp + FPKG_CNT_BUFFER], 0x544E437F ; "\x7fCNT"
+    jne .key_fields_failed
+    lea rsi, [rsp + FPKG_CNT_BUFFER + FPKG_CNT_CONTENT_ID]
+    lea rdi, [rsp + FPKG_CONTENT_ID]
+    mov ecx, FPKG_CONTENT_ID_SIZE / 8
+    rep movsq
+    mov eax, [rsp + FPKG_CNT_BUFFER + FPKG_CNT_ENTRY_COUNT]
+    bswap eax
+    mov [rsp + FPKG_ENTRIES_LEFT], eax
+    dec eax                         ; an empty table wraps and fails too
+    cmp eax, FPKG_CNT_MAX_ENTRIES
+    jae .key_fields_failed
+    mov eax, [rsp + FPKG_CNT_BUFFER + FPKG_CNT_ENTRY_TABLE]
+    bswap eax
+    add rax, [rsp + FPKG_CNT_POSITION]
+    mov [rsp + FPKG_ENTRY_POSITION], rax
+
+.find_entry_keys:
+    mov edi, ebx
+    lea rsi, [rsp + FPKG_CNT_BUFFER]
+    mov edx, FPKG_CNT_ENTRY_SIZE
+    mov rcx, [rsp + FPKG_ENTRY_POSITION]
+    call .pread_exact
+    test eax, eax
+    jnz .key_fields_failed
+    cmp dword [rsp + FPKG_CNT_BUFFER], FPKG_CNT_ENTRY_KEYS_BE
+    je .entry_keys_found
+    add qword [rsp + FPKG_ENTRY_POSITION], FPKG_CNT_ENTRY_SIZE
+    dec dword [rsp + FPKG_ENTRIES_LEFT]
+    jnz .find_entry_keys
+    jmp .key_fields_failed
+
+.entry_keys_found:
+    mov eax, [rsp + FPKG_CNT_BUFFER + 0x14] ; entry size
+    bswap eax
+    cmp eax, FPKG_ENTRY_KEYS_VERIFIER + FPKG_VERIFIER_SIZE
+    jb .key_fields_failed
+    mov ecx, [rsp + FPKG_CNT_BUFFER + 0x10] ; entry offset
+    bswap ecx
+    add rcx, [rsp + FPKG_CNT_POSITION]
+    add rcx, FPKG_ENTRY_KEYS_VERIFIER
+    mov edi, ebx
+    lea rsi, [rsp + FPKG_VERIFIER]
+    mov edx, FPKG_VERIFIER_SIZE
+    call .pread_exact
+    test eax, eax
+    jnz .key_fields_failed
+    call fpkg_close
+    mov edx, 10                    ; content id and verifier read
+    call fpkg_trace
+
+.write_staging:
     ; WRITE(offset, 0, word0, word1), 16 bytes per request.
     xor ebx, ebx
 .write_loop:
@@ -215,11 +328,12 @@ fpkg_mount_hook:
     jc .abort_protocol
     test rax, rax
     jnz .abort_protocol
+    and r15d, ~FPKG_HOOK_UNPROVEN_BIT
 
     mov edx, 8                     ; kernel-side validation passed
     call fpkg_trace
 
-    ; ARM the one-shot same-thread plaintext session.
+    ; ARM the one-shot same-thread session.
     mov esi, FPKG_CONTROL_ARM
     mov edx, FPKG_CONTROL_VERSION
     xor r10d, r10d
@@ -236,19 +350,24 @@ fpkg_mount_hook:
     jmp .call_original
 
 .close_and_call_original:
-    mov edi, ebx
-    CALL_ABS_PLACEHOLDER FPKG_CLOSE_TARGET_PLACEHOLDER
+    call fpkg_close
     jmp .call_original
+
+.key_fields_failed:
+    call fpkg_close
 
 .abort_protocol:
     xor r8d, r8d                   ; protocol abort, no mount result
     call fpkg_clear
+    test r15d, FPKG_HOOK_UNPROVEN_BIT
+    jnz .call_original
     and r15d, (FPKG_HOOK_SCOPE_BIT | FPKG_HOOK_PLAINTEXT_BIT)
 
-.fail_plaintext:
-    ; Once the explicit on-disk marker has been accepted, never fall back to
-    ; native verifyImage.  That would turn a recoverable protocol error into
-    ; an IOC wait with plaintext bytes interpreted as authenticated data.
+.fail_claimed:
+    ; Once the explicit on-disk marker or the default passcode has been
+    ; accepted, never fall back to native verifyImage.  For plaintext, that
+    ; would turn a recoverable protocol error into an IOC wait with plaintext
+    ; bytes interpreted as authenticated data.
     mov ebx, 0x80020016            ; SCE kernel EINVAL
     jmp .leave_scope
 
@@ -320,6 +439,15 @@ fpkg_mount_hook:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; ebx=fd.  The only close site, because core checks how often each placeholder
+; occurs.
+fpkg_close:
+    sub rsp, 8
+    mov edi, ebx
+    CALL_ABS_PLACEHOLDER FPKG_CLOSE_TARGET_PLACEHOLDER
+    add rsp, 8
     ret
 
 ; Inputs follow the registers captured by kekcall:

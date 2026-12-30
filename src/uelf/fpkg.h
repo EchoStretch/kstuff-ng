@@ -20,6 +20,7 @@ enum { SYSCALL_EXIT_FPKG_P2_DISARM = 1, SYSCALL_EXIT_FPKG_P2_RESERVE = 2 };
 void fpkg_p2_handle_sbl_gp(const uint64_t* regs, uint64_t td, uint64_t pa);
 int fpkg_p2_handle_idx_lock_gp(uint64_t* regs, int reg);
 int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg);
+int fpkg_p2_handle_gc_gp(uint64_t* regs, int reg);
 int try_handle_fpkg_p2_return(uint64_t* regs);
 void fpkg_p2_rearm(void);
 void fpkg_p2_syscall_exit(uint64_t flags);

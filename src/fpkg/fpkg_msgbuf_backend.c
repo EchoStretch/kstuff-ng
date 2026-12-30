@@ -138,6 +138,21 @@ static int read_dispatch_window(const struct fpkg_msgbuf_address_profile *profil
 #define ALIAS_1423_T_GATE         0x7981F2A0ULL
 #define ALIAS_1423_READ_SPAN      0x1000ULL
 
+/* A key hook run must end while ShellCore still waits for a wake. In its worst
+ * case the gate race takes both limits, plus 5 s to wait for the coredump task,
+ * close the request, restore the log ring and answer ShellCore. The time is
+ * asked again right before each race. */
+#define ALIAS_1423_RACE_BUDGET_MS \
+    (A53_ALIAS_RACE_LIMIT_MS + A53_ALIAS_REPLY_LIMIT_MS + 5000U)
+
+static int out_of_time(int (*has_time)(uint32_t ms), uint32_t needed_ms) {
+    if (!has_time || has_time(needed_ms))
+        return 0;
+    klog_printf("kstuff-ng: fpkg: [!] key hook run skipped for time: it may need %u s, and app resume is waiting\n",
+                needed_ms / 1000U);
+    return 1;
+}
+
 /* Pre-race stock window: copy up to 0x120000 (~128 KiB) instead of 0x19E000
  * (~647 KiB). All L1/L2 checks and dispatch snapshot fit below 0x11F460. */
 enum {
@@ -156,15 +171,21 @@ _Static_assert(ALIAS_1423_PRE_READ_SIZE <= 0x20000,
                "alias-1423 pre-race window unexpectedly large");
 _Static_assert(ALIAS_1423_L2_TABLE_VA + 0x1C0U * 8U >=
                    ALIAS_1423_PRE_READ_BASE &&
-               ALIAS_1423_L2_TABLE_VA + 0x1C9U * 8U + 8U <=
+               ALIAS_1423_L2_TABLE_VA + ALIAS_1423_L2_DISP_IDX * 8U + 8U <=
                    ALIAS_1423_PRE_READ_END,
                "alias-1423 L2 checks must fit the merged window");
 _Static_assert(ALIAS_1423_DISPATCH_VA + ALIAS_1423_DISPATCH_LEN ==
                    ALIAS_1423_PRE_READ_END,
                "alias-1423 dispatch snapshot must end the merged window");
 
+/* Set once this process has mapped the worker. The A53 may still cache it, so
+ * only the same bytes may go to that place before the next A53 reset. */
+static int g_alias_worker_mapped;
+
+/* `mapped` says whether an earlier run left its aliases in place.
+ * Returns 0, A53_ALIAS_NO_REPLY, or -1 for any other failure. */
 static int alias_1423_read_and_check_stock(uint8_t *snapshot,
-                                           size_t snapshot_size) {
+                                           size_t snapshot_size, int *mapped) {
     uint8_t *pre = malloc(ALIAS_1423_PRE_READ_SIZE);
     if (!pre) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 pre-race window allocation failed\n");
@@ -175,10 +196,11 @@ static int alias_1423_read_and_check_stock(uint8_t *snapshot,
         ALIAS_1423_PRE_READ_SIZE);
     if (read_rc != 0) {
         free(pre);
-        klog_printf("kstuff-ng: fpkg: [!] alias-1423 stock pre-race read failed\n");
-        return -1;
+        klog_printf("kstuff-ng: fpkg: [!] alias-1423 pre-race read failed%s\n",
+                    read_rc == A53_ALIAS_NO_REPLY ? ": no reply" : "");
+        return read_rc;
     }
-    uint64_t l1 = 0, buf_desc = 0, test_desc = 0, exec_desc = 0;
+    uint64_t l1 = 0, buf_desc = 0, test_desc = 0, exec_desc = 0, disp_desc = 0;
     memcpy(&l1, pre + (size_t)(ALIAS_1423_L1_ENTRY_VA - ALIAS_1423_PRE_READ_BASE),
            sizeof(l1));
     memcpy(&buf_desc,
@@ -193,6 +215,10 @@ static int alias_1423_read_and_check_stock(uint8_t *snapshot,
            pre + (size_t)(ALIAS_1423_L2_TABLE_VA + 0x1C9U * 8U -
                           ALIAS_1423_PRE_READ_BASE),
            sizeof(exec_desc));
+    memcpy(&disp_desc,
+           pre + (size_t)(ALIAS_1423_L2_TABLE_VA + ALIAS_1423_L2_DISP_IDX * 8U -
+                          ALIAS_1423_PRE_READ_BASE),
+           sizeof(disp_desc));
     memcpy(snapshot,
            pre + (size_t)(ALIAS_1423_DISPATCH_VA - ALIAS_1423_PRE_READ_BASE),
            snapshot_size);
@@ -204,9 +230,15 @@ static int alias_1423_read_and_check_stock(uint8_t *snapshot,
                     (unsigned long long)l1);
         return -1;
     }
+    /* The worker restores the dispatch table but not the L2 table, so a later
+     * run finds the worker and gate aliases in place. Then only the gate is
+     * raced again. The exec race has also overwritten L2[0x1C8]. */
+    *mapped = g_alias_worker_mapped && exec_desc == ALIAS_1423_EXEC_DESC &&
+              disp_desc == ALIAS_1423_L2_DISP_DESC;
     if ((buf_desc & ~ALIAS_1423_UXN_BIT) != 0x78000741ULL ||
-        (test_desc & ~ALIAS_1423_UXN_BIT) != ALIAS_1423_STOCK_TEST ||
-        (exec_desc & ~ALIAS_1423_UXN_BIT) != ALIAS_1423_STOCK_EXEC) {
+        (!*mapped &&
+         ((test_desc & ~ALIAS_1423_UXN_BIT) != ALIAS_1423_STOCK_TEST ||
+          (exec_desc & ~ALIAS_1423_UXN_BIT) != ALIAS_1423_STOCK_EXEC))) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 L2 table is not stock: "
                     "buf=0x%llx test=0x%llx exec=0x%llx\n",
                     (unsigned long long)buf_desc,
@@ -340,14 +372,17 @@ static int alias_1423_install_aliases(void) {
     return 0;
 }
 
-static int alias_1423_install_gate(void) {
+/* Returns an FPKG_PATCH result. With `mapped`, nothing has changed in the A53
+ * as long as the gate is stock. */
+static int alias_1423_install_gate(int mapped, int (*has_time)(uint32_t ms)) {
     uint32_t gate[6] = {0};
+    int stock = 0;
     for (unsigned attempt = 1; attempt <= 3; attempt++) {
         if (a53_transport_alias_race_1423_ex(
                 ALIAS_1423_T_GATE, (uint32_t)ALIAS_1423_EXEC_VA,
                 alias_1423_race_copy_size(attempt)) != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 dispatch gate race failed\n");
-            return -1;
+            return FPKG_PATCH_REBOOT_REQUIRED;
         }
         /* The gate write now goes through the cacheable 0x79800000 alias,
          * so the low-VA readback and the A53 dispatcher see the new entry
@@ -360,24 +395,28 @@ static int alias_1423_install_gate(void) {
         if (gate[0] == 0x28U && gate[1] == 0x28U &&
             gate[2] == 0x02050030U && gate[3] == 0U &&
             gate[4] == (uint32_t)ALIAS_1423_EXEC_VA && gate[5] == 0U)
-            return 0;
+            return FPKG_PATCH_SUCCESS;
         klog_printf("kstuff-ng: fpkg: alias-1423 gate race retry %u readback: "
                     "%x %x %x %x %x %x\n", attempt,
                     gate[0], gate[1], gate[2], gate[3], gate[4], gate[5]);
-        if (!(gate[0] == 0x01200021U && gate[1] == 0U &&
-              gate[2] == 0x30U && gate[3] == 0U &&
-              gate[4] == 0x111908U && gate[5] == 0U))
+        stock = gate[0] == 0x01200021U && gate[1] == 0U &&
+                gate[2] == 0x30U && gate[3] == 0U &&
+                gate[4] == 0x111908U && gate[5] == 0U;
+        if (!stock)
             break;
     }
     klog_printf("kstuff-ng: fpkg: [!] alias-1423 gate readback mismatch: "
                 "%x %x %x %x %x %x\n",
                 gate[0], gate[1], gate[2], gate[3], gate[4], gate[5]);
-    return -1;
+    return mapped && stock ? FPKG_PATCH_FAILURE : FPKG_PATCH_REBOOT_REQUIRED;
 }
 
+/* `stopped` as for msgbuf_run. */
 static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                               const struct fpkg_bootstrap_record *records,
-                              uint32_t count) {
+                              uint32_t count,
+                              struct fpkg_bootstrap_result *stopped,
+                              int (*has_time)(uint32_t ms)) {
     extern uint64_t sceKernelReadTsc(void);
     enum { REQUEST_SIZE = 0x7A8U, PLAN_SIZE = 0x740U,
            RESTORE_OFF = 0x10U + FPKG_BOOTSTRAP_COUNT * 16U,
@@ -413,18 +452,32 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                     invalid_index, (unsigned long)records[invalid_index].address);
         return FPKG_PATCH_FAILURE;
     }
+    if (out_of_time(has_time, ALIAS_1423_RACE_BUDGET_MS))
+        return FPKG_PATCH_FAILURE;
     uint8_t snapshot[ALIAS_1423_DISPATCH_LEN];
-    if (alias_1423_read_and_check_stock(snapshot, sizeof(snapshot)) != 0 ||
-        alias_1423_upload_worker(profile, PLAN_SIZE) != 0)
+    int mapped = 0;
+    int result = alias_1423_read_and_check_stock(snapshot, sizeof(snapshot),
+                                                 &mapped);
+    if (result != 0)
+        return result == A53_ALIAS_NO_REPLY ? FPKG_PATCH_NO_REPLY
+                                            : FPKG_PATCH_FAILURE;
+    if (alias_1423_upload_worker(profile, PLAN_SIZE) != 0)
         return FPKG_PATCH_FAILURE;
 
-    /* From here on A53 page tables are mutated: any failure needs a reboot. */
-    klog_printf("kstuff-ng: fpkg: alias-1423 race R-X L2[0x1C9] -> 0x%llx and L2[0x1CC] -> 0x%llx\n",
-                (unsigned long long)ALIAS_1423_EXEC_DESC,
-                (unsigned long long)ALIAS_1423_L2_DISP_DESC);
-    if (alias_1423_install_aliases() != 0 ||
-        alias_1423_install_gate() != 0)
-        return FPKG_PATCH_REBOOT_REQUIRED;
+    if (mapped) {
+        klog_printf("kstuff-ng: fpkg: alias-1423 worker still mapped, race the gate only\n");
+    } else {
+        /* From here on A53 page tables are mutated: any failure needs a reboot. */
+        klog_printf("kstuff-ng: fpkg: alias-1423 race R-X L2[0x1C9] -> 0x%llx and L2[0x1CC] -> 0x%llx\n",
+                    (unsigned long long)ALIAS_1423_EXEC_DESC,
+                    (unsigned long long)ALIAS_1423_L2_DISP_DESC);
+        if (alias_1423_install_aliases() != 0)
+            return FPKG_PATCH_REBOOT_REQUIRED;
+        g_alias_worker_mapped = 1;
+    }
+    result = alias_1423_install_gate(mapped, has_time);
+    if (result != FPKG_PATCH_SUCCESS)
+        return result;
 
     const uint64_t nonce = sceKernelReadTsc() ^
                            ((uint64_t)profile->firmware << 24) ^
@@ -442,11 +495,14 @@ static int alias_install_1423(const struct fpkg_msgbuf_address_profile *profile,
                 (unsigned long long)reply.nonce, reply.marker,
                 reply.status, reply.index, reply.verified,
                 reply.publications);
-    if (reply.nonce != nonce || reply.marker != 0xC0DE0001U ||
-        reply.status != 0U || reply.index != FPKG_BOOTSTRAP_COUNT ||
-        reply.verified != FPKG_BOOTSTRAP_COUNT ||
-        reply.publications != 4U) {
+    /* The transport accepts only a reply with this nonce and a result marker. */
+    const struct fpkg_bootstrap_result outcome =
+        fpkg_bootstrap_result_from_worker(&reply);
+    if (!fpkg_bootstrap_result_valid(&outcome, count,
+                                     FPKG_BOOTSTRAP_MSGBUF_TABLE)) {
         klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker result invalid\n");
+        if (stopped)
+            *stopped = outcome;
         return FPKG_PATCH_REBOOT_REQUIRED;
     }
     return FPKG_PATCH_SUCCESS;
@@ -468,9 +524,23 @@ static void synthesize_devkit_dispatch_window(
     memcpy(window + MSGBUF_NEW_TABLE_SNAPSHOT_PREFIX, hook, sizeof(hook));
 }
 
-static int msgbuf_install(void *context,
-                           const struct fpkg_bootstrap_record *records,
-                           uint32_t count) {
+/* As in run_install_locked, which does not see the failure of a key hook run:
+ * after a critical notification the A53 state is uncertain. */
+static int final_result(int result, struct fpkg_bootstrap_result *stopped) {
+    if (!stopped || result == FPKG_PATCH_SUCCESS ||
+        !fpkg_has_critical_notification())
+        return result;
+    memset(stopped, 0, sizeof(*stopped));
+    return FPKG_PATCH_REBOOT_REQUIRED;
+}
+
+/* Without `stopped`, a failed worker check is reported to the user here. The
+ * far write route ignores `has_time`: a run takes 3.4 s, so an unanswered
+ * request still ends in time after the longest wait for app swap. */
+static int msgbuf_run(void *context,
+                      const struct fpkg_bootstrap_record *records,
+                      uint32_t count, struct fpkg_bootstrap_result *stopped,
+                      int (*has_time)(uint32_t ms)) {
     const struct fpkg_msgbuf_address_profile *profile = context;
     if (!profile || !records ||
         count != FPKG_BOOTSTRAP_RECORD_COUNT)
@@ -483,7 +553,9 @@ static int msgbuf_install(void *context,
         profile->firmware == 0x14230000U ||
         profile->firmware == 0x14400000U ||
         profile->firmware == 0x14420000U)
-        return alias_install_1423(profile, records, count);
+        return final_result(
+            alias_install_1423(profile, records, count, stopped, has_time),
+            stopped);
     const size_t blob_size = (uintptr_t)fpkg_msgbuf_blob_common_end -
                             (uintptr_t)fpkg_msgbuf_blob_common_start;
     const int devkit_readless =
@@ -621,6 +693,10 @@ static int msgbuf_install(void *context,
         const int completed = outcome.restored;
         if (!fpkg_bootstrap_result_valid(&outcome, count,
                 FPKG_BOOTSTRAP_MSGBUF_TABLE)) {
+            if (stopped) {
+                *stopped = outcome;
+                goto out;
+            }
             const char *fault = reply.status == 2 ? "invalid record VA" :
                                 reply.status == 7 ? "stage-1 VA translation" :
                                 reply.status == 10 ? "stage-3 write translation" :
@@ -659,7 +735,13 @@ static int msgbuf_install(void *context,
 out:
     free(deci_payload);
     free(blob);
-    return result;
+    return final_result(result, stopped);
+}
+
+static int msgbuf_install(void *context,
+                          const struct fpkg_bootstrap_record *records,
+                          uint32_t count) {
+    return msgbuf_run(context, records, count, NULL, NULL);
 }
 
 int fpkg_msgbuf_enable(struct fpkg_patch_transport *transport,
@@ -674,6 +756,7 @@ int fpkg_msgbuf_enable(struct fpkg_patch_transport *transport,
         return -1;
     transport->context = (void *)profile;
     transport->install_bootstrap = msgbuf_install;
+    transport->run_bootstrap = msgbuf_run;
     transport->bootstrap_write_backend = 0;
     return 0;
 }

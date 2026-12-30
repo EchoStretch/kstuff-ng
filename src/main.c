@@ -7,12 +7,14 @@
 #include <ps5/klog.h>
 
 #include "../include/r0gdb-bootstrap.h"
+#include "fpkg/fpkg_license.h"
 #include "fpkg/fpkg_manager.h"
 #include "shellui_patch.h"
 #include "core/diag.h"
 #include <ps5/kernel.h>
 #include "uelf/shared_area.h"
 #include "krw_lock.h"
+#include "utils.h"
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -279,6 +281,22 @@ int patch_app_db(void);
 
 int sceKernelSetProcessName(const char *name);
 
+static void* license_repair_thread(void* arg)
+{
+    (void)arg;
+    /* Run after the first FPKG install resolves so license file I/O does not overlap the A53 patch
+       install (auth-id swap, A53 IPC). Generous bound: installs can take ~50 s, and we proceed anyway
+       if the console never reaches a resolved install. A later slow repair can still overlap a wake
+       reinstall, which is benign (the pre-gate build overlapped every install and ran for weeks). */
+    fpkg_manager_wait_initial_install(150000);
+    unsigned licenses = fpkg_license_repair();
+    klog_printf("kstuff-ng: license: %u added\n", licenses);
+    load_stamp("license repair");
+    if(licenses)
+        notify("Restored %u missing FPKG license%s. Locked DLC should work now.",
+               licenses, licenses == 1 ? "" : "s");
+    return 0;
+}
 int main(void)
 {
     sceKernelSetProcessName("kstuff.elf");
@@ -347,6 +365,23 @@ int main(void)
         fpkg_monitor_rv = fpkg_manager_start_power_monitor();
         klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
     }
+    /* Off the main thread so spun-down USB drives or large DLC sets cannot delay init. */
+    if(fpkg_supported)
+    {
+        pthread_t license_td;
+        int license_rc = pthread_create(&license_td, 0, license_repair_thread, 0);
+        if(!license_rc)
+            pthread_detach(license_td);
+        else if(fpkg_monitor_rv == 0)
+        {
+            /* Monitor runs async; this (idle) thread can wait for the install and repair inline. */
+            klog_printf("kstuff-ng: license repair thread failed (%d); running it inline\n", license_rc);
+            license_repair_thread(0);
+        }
+        else
+            /* Monitor also runs on this thread below; retry the repair on the next load. */
+            klog_printf("kstuff-ng: license repair + monitor threads failed (%d); skipping repair this load\n", license_rc);
+    }
 
     if(fpkg_monitor_rv)
     {
@@ -367,7 +402,7 @@ int main(void)
     struct kstuff_fpkg_p2_clear_stats clear_seen = {0};
     uint64_t life_seen[5] = {0};
     uint64_t lock_seen[7] = {0};
-    uint64_t cleanup_seen[3] = {0};
+    uint64_t cleanup_seen[4] = {0};
     struct p2_scope_seen scope_seen[SHARED_FPKG_SCOPE_SLOTS] = {0};
     const uint64_t kdata_base = args->kdata_base_addr;
     uint64_t p3_lock_seen[10] = {0};

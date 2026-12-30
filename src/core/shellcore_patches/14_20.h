@@ -20,6 +20,11 @@ static struct shellcore_patch shellcore_patches_1420_retail[] = {
 
     {0x81F650, "\xc3", 1}, // callback to sceRifManagerRegisterActivationCallback
 
+    // SetEndTime expiry bypass (launch-safe), the same site as 14.23's
+    // `mov eax,0x80E9000F; jb`. No 14.20 ShellCore dump is available, so the
+    // original `jb` bytes guard the patch and a mismatch skips it.
+    {0x80E3BA, "\x90\x90\x90\x90\x90\x90", 6, "\x0f\x82\xf9\x00\x00\x00", 6},
+
     {0x1841630, "\x31\xc0\xc3", 3}, // VR
     {0x1845B60, "\x31\xc0\xc3", 3}, // VR2 Update bypass
     {0x6995BA, "\x66\x90", 2}, // force getSceSysDirPath to take isDebuggerOrAppHomeLaunchedApp=1 path, by ArkSama

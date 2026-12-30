@@ -5,6 +5,12 @@
 
 #include "fpkg_patch.h"
 
+/* Limits of one alias request: overwriting the raced word, then the reply. */
+#define A53_ALIAS_RACE_LIMIT_MS  8000U
+#define A53_ALIAS_REPLY_LIMIT_MS 15000U
+/* The request was sent, but no reply came within that limit. */
+#define A53_ALIAS_NO_REPLY (-2)
+
 struct a53_transport_options {
     int persistent;
     int batch;

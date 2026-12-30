@@ -1030,7 +1030,7 @@ static int install_shellcore_fpkg_hook(
                                   syscall_target, 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   SHELLCORE_FPKG_CLOSE_PLACEHOLDER,
-                                  helper_target[0], 2)
+                                  helper_target[0], 1)
     || replace_shellcore_blob_u64(prepared_blob, blob_size,
                                   SHELLCORE_FPKG_OPEN_PLACEHOLDER,
                                   helper_target[1], 1)
@@ -2309,6 +2309,14 @@ if (fwver < 0x1400) {
                             (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
             else
                 klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
+            // The key table's globals are known for these retail kernels only; UELF checks their values before every use.
+            if(FPKG_KEYTAB_FIRMWARE_SUPPORTED(fwver) && get_kit_type() == KIT_RETAIL)
+            {
+                uint64_t keyed_kdata = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_keyed.kdata);
+                uint64_t base = kdata_base;
+                if(copyin(keyed_kdata, &base, 8) != 8)
+                    klog_printf("kstuff-ng: DIAG FPKG P2 key table publish failed; encrypted FPKGs off\n");
+            }
         }
         {
             // "auth sm sx" brackets every authmgr SAMU call; same .data offset on 14.00 and 14.22, so prove name and class before UELF trusts it.

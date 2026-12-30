@@ -414,14 +414,20 @@ static int try_handle_gp_probe(uint64_t* regs)
 {
     if(try_handle_fself_p3_gp(regs))
         return 1;
+    /* Last (highest-index) match wins. Do not switch to first-match without re-checking the cleanup
+       foreign-fault path: a fault that leaves the poison in two registers relies on this order so the
+       healing CAS cannot strand a poison|waiters value it could never clear. */
     int reg = -1;
     for(int i = 0; i <= R15; i++)
         if(regs[i] == KSTUFF_GP_PROBE_POISON
         || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
-        || kstuff_is_cleanup_mtx_poison(regs[i]))
+        || kstuff_is_cleanup_mtx_poison(regs[i])
+        || regs[i] == KSTUFF_GC_LOCK_POISON)
             reg = i;
     if(reg >= 0 && kstuff_is_cleanup_mtx_poison(regs[reg]))
         return fpkg_p2_handle_cleanup_gp(regs, reg);
+    if(reg >= 0 && regs[reg] == KSTUFF_GC_LOCK_POISON)
+        return fpkg_p2_handle_gc_gp(regs, reg);
     if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
         return fpkg_p2_handle_idx_lock_gp(regs, reg);
     if(reg < 0 || !shared_area.gp_probe.lock)

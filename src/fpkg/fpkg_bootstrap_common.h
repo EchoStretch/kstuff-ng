@@ -15,11 +15,6 @@ enum fpkg_bootstrap_result_mode {
     FPKG_BOOTSTRAP_MSGBUF_TABLE,
 };
 
-struct fpkg_bootstrap_result {
-    uint32_t status, index, verified;
-    uint32_t restored, publications;
-};
-
 struct fpkg_bootstrap_deci_plan {
     uint64_t nonce;
     uint32_t magic, count;
