@@ -2452,6 +2452,13 @@ static int fpkg_p2_ctx_has_synthetic_indices(uint64_t ctx)
 }
 
 #define FPKG_P2_CLEANUP_PA_CLAIMED 1ull
+#define FPKG_P2_CLEANUP_STATE_GEN_SHIFT 51
+#define FPKG_P2_CLEANUP_PA_MASK ((1ull << FPKG_P2_CLEANUP_STATE_GEN_SHIFT) - 1)
+
+static uint64_t fpkg_p2_cleanup_state(uint64_t pa, uint64_t gen)
+{
+    return (gen << FPKG_P2_CLEANUP_STATE_GEN_SHIFT) | (pa & FPKG_P2_CLEANUP_PA_MASK);
+}
 
 static void fpkg_p2_restore_cleanup_mtx(uint64_t pa, uint64_t poison)
 {
@@ -2460,8 +2467,17 @@ static void fpkg_p2_restore_cleanup_mtx(uint64_t pa, uint64_t poison)
     while((old & ~0xfull) == poison)
     {
         if(__atomic_compare_exchange_n(word, &old, FPKG_P2_MTX_UNOWNED, 0,
-                                       __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        {
+            if(old & 0xfull)
+            {
+                __atomic_fetch_add(&shared_area.gp_probe.heals, 1,
+                                   __ATOMIC_RELAXED);
+                KLOGK(KLOGK_URGENT, "P2 cleanup mtx heal word=0x%lx flags=0x%lx",
+                      (unsigned long)old, (unsigned long)(old & 0xfull));
+            }
             return;
+        }
     }
 }
 
@@ -2486,7 +2502,8 @@ static uint64_t fpkg_p2_plant_cleanup(const uint64_t* regs, uint64_t td)
     || !fpkg_p2_ctx_has_synthetic_indices(ctx))
         return FPKG_P2_CLEANUP_FAIL_CTX;
     if(!virt2phys(ctx + FPKG_P2_CTX_MTX_WORD, &pa, &limit)
-    || limit - pa < 8 || (pa & 7) || pa <= FPKG_P2_CLEANUP_PA_CLAIMED)
+    || limit - pa < 8 || (pa & 7) || pa <= FPKG_P2_CLEANUP_PA_CLAIMED
+    || pa > FPKG_P2_CLEANUP_PA_MASK)
         return FPKG_P2_CLEANUP_FAIL_PA;
     int slot_idx = -1;
     for(int i = 0; i < SHARED_FPKG_CLEANUP_SLOTS; i++)
@@ -2503,11 +2520,14 @@ static uint64_t fpkg_p2_plant_cleanup(const uint64_t* regs, uint64_t td)
     if(slot_idx < 0)
         return FPKG_P2_CLEANUP_FAIL_BUSY;
     struct kstuff_fpkg_cleanup_slot* slot = &shared_area.gp_probe.cleanup_slots[slot_idx];
+    uint64_t gen = (__atomic_load_n(&slot->gen, __ATOMIC_RELAXED) + 1)
+                 & KSTUFF_CLEANUP_MTX_POISON_GEN_COUNT_MASK;
+    __atomic_store_n(&slot->gen, gen, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->ctx, ctx, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->td, td, __ATOMIC_RELEASE);
     uint64_t unowned = FPKG_P2_MTX_UNOWNED;
     if(!__atomic_compare_exchange_n((uint64_t*)__builtin_assume_aligned(DMEM + pa, 8), &unowned,
-                                    kstuff_cleanup_mtx_poison(slot_idx), 0,
+                                    kstuff_cleanup_mtx_poison(slot_idx, gen), 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
     {
         __atomic_store_n(&slot->td, 0, __ATOMIC_RELEASE);
@@ -2515,10 +2535,11 @@ static uint64_t fpkg_p2_plant_cleanup(const uint64_t* regs, uint64_t td)
         __atomic_store_n(&slot->word_pa, 0, __ATOMIC_RELEASE);
         return FPKG_P2_CLEANUP_FAIL_LOCKED;
     }
-    __atomic_store_n(&slot->word_pa, pa, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->word_pa, fpkg_p2_cleanup_state(pa, gen), __ATOMIC_RELEASE);
     __atomic_fetch_add(&shared_area.gp_probe.cleanup_planted, 1,
                        __ATOMIC_RELAXED);
-    KLOGK(KLOGK_ROUTINE, "P2 cleanup planted slot=%d td=%lx", slot_idx, td);
+    KLOGK(KLOGK_ROUTINE, "P2 cleanup planted slot=%d gen=%lu td=%lx",
+          slot_idx, (unsigned long)gen, td);
     return 0;
 }
 
@@ -2527,14 +2548,18 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
     uint64_t td;
     if(copy_current_thread_from_pcpu_cached(&td))
         return 0;
-    const int slot_idx = kstuff_cleanup_mtx_poison_slot(regs[reg]);
+    const uint64_t poison = regs[reg];
+    const int slot_idx = kstuff_cleanup_mtx_poison_slot(poison);
+    const uint64_t gen = kstuff_cleanup_mtx_poison_gen(poison);
     if(slot_idx >= 0 && slot_idx < SHARED_FPKG_CLEANUP_SLOTS)
     {
         struct kstuff_fpkg_cleanup_slot* slot = &shared_area.gp_probe.cleanup_slots[slot_idx];
-        uint64_t pa = __atomic_load_n(&slot->word_pa, __ATOMIC_ACQUIRE);
-        // A second fault of the same acquisition (another register still held the poison) finds the state already consumed.
-        if(pa > FPKG_P2_CLEANUP_PA_CLAIMED
-        && __atomic_compare_exchange_n(&slot->word_pa, &pa, FPKG_P2_CLEANUP_PA_CLAIMED, 0,
+        uint64_t state = __atomic_load_n(&slot->word_pa, __ATOMIC_ACQUIRE);
+        uint64_t pa = state & FPKG_P2_CLEANUP_PA_MASK;
+        uint64_t state_gen = state >> FPKG_P2_CLEANUP_STATE_GEN_SHIFT;
+        // A second fault of the same acquisition (another register still held the poison) finds the state consumed or the slot reused with a newer gen.
+        if(pa > FPKG_P2_CLEANUP_PA_CLAIMED && state_gen == gen
+        && __atomic_compare_exchange_n(&slot->word_pa, &state, FPKG_P2_CLEANUP_PA_CLAIMED, 0,
                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         {
             uint64_t failure = 0;
@@ -2556,13 +2581,14 @@ int fpkg_p2_handle_cleanup_gp(uint64_t* regs, int reg)
                 {
                     __atomic_fetch_add(&shared_area.gp_probe.cleanup_emulated, 1,
                                        __ATOMIC_RELAXED);
-                    KLOGK(KLOGK_ROUTINE, "P2 cleanup emulated slot=%d td=%lx", slot_idx, td);
+                    KLOGK(KLOGK_ROUTINE, "P2 cleanup emulated slot=%d gen=%lu td=%lx",
+                          slot_idx, (unsigned long)gen, td);
                     observe_current_syscall_emulated();
                 }
             }
             if(failure)
                 fpkg_p2_cleanup_fail(failure);
-            fpkg_p2_restore_cleanup_mtx(pa, kstuff_cleanup_mtx_poison(slot_idx));
+            fpkg_p2_restore_cleanup_mtx(pa, kstuff_cleanup_mtx_poison(slot_idx, gen));
             __atomic_store_n(&slot->td, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&slot->ctx, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&slot->word_pa, 0, __ATOMIC_RELEASE);
@@ -2579,14 +2605,16 @@ static void fpkg_p2_drop_cleanup(uint64_t td)
     for(int i = 0; i < SHARED_FPKG_CLEANUP_SLOTS; i++)
     {
         struct kstuff_fpkg_cleanup_slot* slot = &shared_area.gp_probe.cleanup_slots[i];
-        uint64_t pa = __atomic_load_n(&slot->word_pa, __ATOMIC_ACQUIRE);
+        uint64_t state = __atomic_load_n(&slot->word_pa, __ATOMIC_ACQUIRE);
+        uint64_t pa = state & FPKG_P2_CLEANUP_PA_MASK;
+        uint64_t gen = state >> FPKG_P2_CLEANUP_STATE_GEN_SHIFT;
         if(pa <= FPKG_P2_CLEANUP_PA_CLAIMED
         || __atomic_load_n(&slot->td, __ATOMIC_ACQUIRE) != td)
             continue;
-        if(!__atomic_compare_exchange_n(&slot->word_pa, &pa, FPKG_P2_CLEANUP_PA_CLAIMED, 0,
+        if(!__atomic_compare_exchange_n(&slot->word_pa, &state, FPKG_P2_CLEANUP_PA_CLAIMED, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             continue;
-        fpkg_p2_restore_cleanup_mtx(pa, kstuff_cleanup_mtx_poison(i));
+        fpkg_p2_restore_cleanup_mtx(pa, kstuff_cleanup_mtx_poison(i, gen));
         __atomic_store_n(&slot->td, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&slot->ctx, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&slot->word_pa, 0, __ATOMIC_RELEASE);
