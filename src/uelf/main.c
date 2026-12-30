@@ -16,6 +16,9 @@
 #include "npdrm.h"
 #include "shared_area.h"
 #include "fpkg_resume_worker.h"
+#ifndef FREEBSD
+#include "klogk.h"
+#endif
 
 int have_error_code;
 int intno;
@@ -393,7 +396,7 @@ static inline int handle_generic_decrypt_trap(uint64_t* regs)
     log_msg("uelf: unhandled debug trap\n");
     log_word(regs[RIP]);
     log_word(16);
-    RETURN_GENERIC_DECRYPT(1);
+    RETURN_GENERIC_DECRYPT(0);
 }
 
 #ifndef FREEBSD
@@ -508,6 +511,7 @@ void handle(uint64_t* regs)
     METRIC_INC(handle_entries);
     const int initial_from_user = !!(regs[CS] & 3);
     const int initial_from_copyio = !!(regs[EFLAGS] & 0x40000);
+    const uint64_t initial_eflags = regs[EFLAGS];
     const uint64_t rip = regs[RIP];
     if(initial_from_user)
         METRIC_INC(handle_from_userspace_entries);
@@ -528,10 +532,21 @@ void handle(uint64_t* regs)
     && __builtin_expect(intno != 3, 1))
     {
 #ifndef FREEBSD
-        handle_kernel_trap_fast(regs, rip);
+        const int handled = handle_kernel_trap_fast(regs, rip);
 #else
-        handle_generic_decrypt_trap(regs);
+        const int handled = handle_generic_decrypt_trap(regs);
 #endif
+        if(__builtin_expect(!handled && intno == 13, 0))
+        {
+            // RF does not suppress #GP on x86-64: returning with RF=1 would retry
+            // the same faulting instruction forever instead of panicking cleanly.
+#ifndef FREEBSD
+            KLOGK(KLOGK_URGENT, "unhandled kernel #GP rip=%lx errc=%lx rsp=%lx",
+                  rip, regs[ERRC], regs[RSP]);
+#endif
+            regs[EFLAGS] = initial_eflags;
+            goto from_userspace;
+        }
         RETURN_HANDLE();
     }
     else if(!initial_from_user && !initial_from_copyio
