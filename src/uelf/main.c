@@ -415,9 +415,9 @@ static int try_handle_gp_probe(uint64_t* regs)
     for(int i = 0; i <= R15; i++)
         if(regs[i] == KSTUFF_GP_PROBE_POISON
         || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
-        || regs[i] == KSTUFF_CLEANUP_MTX_POISON)
+        || kstuff_is_cleanup_mtx_poison(regs[i]))
             reg = i;
-    if(reg >= 0 && regs[reg] == KSTUFF_CLEANUP_MTX_POISON)
+    if(reg >= 0 && kstuff_is_cleanup_mtx_poison(regs[reg]))
         return fpkg_p2_handle_cleanup_gp(regs, reg);
     if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
         return fpkg_p2_handle_idx_lock_gp(regs, reg);
