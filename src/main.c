@@ -372,15 +372,11 @@ int main(void)
         int license_rc = pthread_create(&license_td, 0, license_repair_thread, 0);
         if(!license_rc)
             pthread_detach(license_td);
-        else if(fpkg_monitor_rv == 0)
-        {
-            /* Monitor runs async; this (idle) thread can wait for the install and repair inline. */
-            klog_printf("kstuff-ng: license repair thread failed (%d); running it inline\n", license_rc);
-            license_repair_thread(0);
-        }
         else
-            /* Monitor also runs on this thread below; retry the repair on the next load. */
-            klog_printf("kstuff-ng: license repair + monitor threads failed (%d); skipping repair this load\n", license_rc);
+            /* Running the repair inline would block main() on the initial-install wait (up to 150 s),
+               stalling the 14.xx P3 log relay and the getppid handover. The repair is idempotent and
+               re-runs each load, so skip it this load instead of blocking. */
+            klog_printf("kstuff-ng: license repair thread failed (%d); skipping repair this load\n", license_rc);
     }
 
     if(fpkg_monitor_rv)

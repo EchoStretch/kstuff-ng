@@ -371,7 +371,8 @@ static unsigned repair_tree(const char* dir, const char* file, unsigned depth)
     unsigned added = 0;
     if(!depth)
     {
-        if(snprintf(path, sizeof(path), "%s/%s", dir, file) >= (int)sizeof(path))
+        const int n = snprintf(path, sizeof(path), "%s/%s", dir, file);
+        if(n < 0 || n >= (int)sizeof(path))
             return 0;
         return (unsigned)repair_package(path);
     }

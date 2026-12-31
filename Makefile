@@ -327,6 +327,7 @@ clean:
 	rm -rf $(FPKG_BUILD)
 	rm -rf $(ISAL_OBJDIR) $(ISAL_LIB)
 	rm -rf $(BEARSSL)/build/obj $(BEARSSL_LIB)
+	rm -f $(BEARSSL_CC_STAMP)
 
 .PHONY: all clean modules
 
