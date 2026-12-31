@@ -17,6 +17,9 @@
 #include "shared_area.h"
 #include "fpkg_resume_worker.h"
 #include "sud.h"
+#ifndef FREEBSD
+#include "klogk.h"
+#endif
 
 int have_error_code;
 int intno;
@@ -42,6 +45,110 @@ extern char loadSelfSegment_epilogue[];
 extern char decryptSelfBlock_epilogue[];
 extern char decryptMultipleSelfBlocks_epilogue[];
 extern char mprotect_fix_start[];
+#endif
+
+#ifndef FREEBSD
+static void widen_mprotect_max_prot(uint64_t* regs)
+{
+    if(!uelf_is_no_tf())
+        return;
+
+    uint64_t td = regs[RDI];
+    uint64_t proc;
+    uint64_t uap[3];
+
+    // sy_call(td, uap) receives unpacked syscall arguments in rsi for direct
+    // mprotect, indirect syscall/__syscall, and KEKCALL_REMOTE_SYSCALL alike.
+    if(copy_u64_from_kernel(&proc, td + td_proc) || !proc
+    || copy_from_kernel(uap, regs[RSI], sizeof(uap)))
+        return;
+
+    uint64_t addr = uap[0];
+    uint64_t len = uap[1];
+    uint64_t prot = uap[2];
+
+    if(!len || addr + len < addr)
+        return;
+
+    // PROT_NONE can never exceed max_protection, so the kernel's check cannot
+    // fail; skip the walk instead of ORing READ into every covered entry.
+    if((prot & 7) == 0)
+        return;
+
+    // The 14.x kernel rejects adding exec (or write) when the vmem entry's
+    // max_protection does not allow it, so widen max_protection first and let
+    // the stock mprotect update the page tables.
+    uint64_t vmspace, entry;
+    if(copy_u64_from_kernel(&vmspace, proc + 0x200) || !vmspace
+    || copy_u64_from_kernel(&entry, vmspace + 0x1d0) || !entry)
+        return;
+
+    // READ is always included (| 1): the core helper widens for kstuff's own RX
+    // remote calls, and an exec-only request still needs READ on PS5 text pages.
+    const uint16_t want = (uint16_t)((prot & 7) | 1);
+    // Lock-free walk of a live map: bound both the descent and the forward walk
+    // so a tree transiently cyclic under a concurrent splay rotation (Wine/HEN
+    // remapping) costs at most a few thousand page walks, not ~200k, in-trap.
+    int found = 0;
+    for(int depth = 0; entry && depth < 4096; depth++)
+    {
+        uint64_t start, end;
+        if(copy_u64_from_kernel(&start, entry + 0x20)
+        || copy_u64_from_kernel(&end, entry + 0x28))
+            return;
+        if(addr < start)
+        {
+            if(copy_u64_from_kernel(&entry, entry + 0x10))
+                return;
+        }
+        else if(addr >= end)
+        {
+            if(copy_u64_from_kernel(&entry, entry + 0x18))
+                return;
+        }
+        else
+        {
+            found = 1;
+            break;
+        }
+    }
+    if(!found)
+        return;
+
+    // vm_map entries are linked in address order.
+    // The walk follows entry+0x08 through a live, lock-free map, so re-validate
+    // each node before writing max_protection: a torn/stale `next` caught mid
+    // splay-rotation can land on a mapped-but-unrelated kernel allocation, and
+    // a blind 2-byte write there corrupts it -> later panic. Only widen a node
+    // that is internally consistent (start < end), genuinely overlaps the
+    // target range (start < addr+len && end > addr), and advances the walk
+    // forward (start strictly increasing); anything else stops the walk. Every
+    // node of a well-formed address-ordered chain passes, so the RX-widen
+    // behavior is unchanged.
+    uint64_t prev_start = 0;
+    int walked = 0;
+    for(int count = 0; entry && count < 4096; count++)
+    {
+        uint64_t start, end, next;
+        uint16_t max_prot;
+        if(copy_u64_from_kernel(&start, entry + 0x20)
+        || copy_u64_from_kernel(&end, entry + 0x28))
+            return;
+        if(start >= addr + len)
+            break;
+        if(start >= end || end <= addr || (walked && start <= prev_start))
+            break;
+        if(copy_u64_from_kernel(&next, entry + 0x08)
+        || copy_u16_from_kernel(&max_prot, entry + 0x66))
+            return;
+        if(max_prot && (max_prot & want) != want
+        && copy_u16_to_kernel(entry + 0x66, (uint16_t)(max_prot | want)))
+            return;
+        prev_start = start;
+        walked = 1;
+        entry = next;
+    }
+}
 #endif
 
 void handle_syscall(uint64_t* regs, int allow_kekcall)
@@ -100,7 +207,17 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
         handle_ioctl_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
-    if(IS(mprotect) || IS_FPKG(mdbg_call))
+    if(uelf_is_no_tf())
+    {
+        if(IS(mprotect))
+        {
+            METRIC_INC(syscall_fix_dispatches);
+            observe_syscall_armed(KSTUFF_SYSCALL_MPROTECT);
+            widen_mprotect_max_prot(regs);
+            RETURN_HANDLE_SYSCALL();
+        }
+    }
+    else if(IS(mprotect) || IS_FPKG(mdbg_call))
     {
         METRIC_INC(syscall_fix_dispatches);
         observe_syscall_armed(IS(mprotect) ? KSTUFF_SYSCALL_MPROTECT : KSTUFF_SYSCALL_MDBG_CALL);
@@ -131,35 +248,50 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     {
         METRIC_INC(syscall_fself_dispatches);
         observe_syscall_armed(KSTUFF_SYSCALL_EXECVE);
-        handle_fself_syscall(regs);
+        if(uelf_is_no_tf())
+            handle_aslr_notf_execve(regs);
+        else
+            handle_fself_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(dynlib_load_prx))
     {
-        METRIC_INC(syscall_fself_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_DYNLIB_LOAD_PRX);
-        handle_fself_syscall(regs);
+        if(!uelf_is_no_tf())
+        {
+            METRIC_INC(syscall_fself_dispatches);
+            observe_syscall_armed(KSTUFF_SYSCALL_DYNLIB_LOAD_PRX);
+            handle_fself_syscall(regs);
+        }
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(get_self_auth_info))
     {
-        METRIC_INC(syscall_fself_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_GET_SELF_AUTH_INFO);
-        handle_fself_syscall(regs);
+        if(!uelf_is_no_tf())
+        {
+            METRIC_INC(syscall_fself_dispatches);
+            observe_syscall_armed(KSTUFF_SYSCALL_GET_SELF_AUTH_INFO);
+            handle_fself_syscall(regs);
+        }
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(get_sdk_compiled_version))
     {
-        METRIC_INC(syscall_fself_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_GET_SDK_COMPILED_VERSION);
-        handle_fself_syscall(regs);
+        if(!uelf_is_no_tf())
+        {
+            METRIC_INC(syscall_fself_dispatches);
+            observe_syscall_armed(KSTUFF_SYSCALL_GET_SDK_COMPILED_VERSION);
+            handle_fself_syscall(regs);
+        }
         RETURN_HANDLE_SYSCALL();
     }
     if(IS_FPKG(get_fpkg_sdk_compiled_version))
     {
-        METRIC_INC(syscall_fself_dispatches);
-        observe_syscall_armed(KSTUFF_SYSCALL_GET_FPKG_SDK_COMPILED_VERSION);
-        handle_fself_syscall(regs);
+        if(!uelf_is_no_tf())
+        {
+            METRIC_INC(syscall_fself_dispatches);
+            observe_syscall_armed(KSTUFF_SYSCALL_GET_FPKG_SDK_COMPILED_VERSION);
+            handle_fself_syscall(regs);
+        }
         RETURN_HANDLE_SYSCALL();
     }
 #endif
@@ -278,7 +410,7 @@ static inline int handle_generic_decrypt_trap(uint64_t* regs)
     log_msg("uelf: unhandled debug trap\n");
     log_word(regs[RIP]);
     log_word(16);
-    RETURN_GENERIC_DECRYPT(1);
+    RETURN_GENERIC_DECRYPT(0);
 }
 
 #ifndef FREEBSD
@@ -291,8 +423,64 @@ static inline int is_fself_trap_rip(uint64_t rip)
         || rip == (uint64_t)decryptMultipleSelfBlocks_epilogue;
 }
 
+// Any thread that read the poisoned owner faults here, so match on the value rather than a one-shot flag.
+static int try_handle_gp_probe(uint64_t* regs)
+{
+    if(try_handle_fself_p3_gp(regs))
+        return 1;
+    int reg = -1;
+    for(int i = 0; i <= R15; i++)
+        if(regs[i] == KSTUFF_GP_PROBE_POISON
+        || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
+        || kstuff_is_cleanup_mtx_poison(regs[i]))
+            reg = i;
+    if(reg >= 0 && kstuff_is_cleanup_mtx_poison(regs[reg]))
+        return fpkg_p2_handle_cleanup_gp(regs, reg);
+    if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
+        return fpkg_p2_handle_idx_lock_gp(regs, reg);
+    if(reg < 0 || !shared_area.gp_probe.lock)
+        return 0;
+    uint64_t phys, limit;
+    if(!virt2phys(shared_area.gp_probe.lock + 0x18, &phys, &limit))
+        return 0;
+    uint64_t td;
+    if(copy_current_thread_from_pcpu_cached(&td))
+        return 0;
+    fpkg_p2_handle_sbl_gp(regs, td, phys);
+    // The spin loop reads the owner's state; pointing it at ourselves keeps it valid and the next re-read sees the free word.
+    regs[reg] = td;
+    if(__atomic_load_n(&shared_area.gp_probe.seq, __ATOMIC_ACQUIRE))
+        return 1;
+    shared_area.gp_probe.rip = regs[RIP];
+    shared_area.gp_probe.reg = reg;
+    shared_area.gp_probe.rbx = regs[RBX];
+    shared_area.gp_probe.rbp = regs[RBP];
+    shared_area.gp_probe.rsp = regs[RSP];
+    shared_area.gp_probe.thread = td;
+    uint64_t frame = regs[RBP];
+    for(int i = 0; i < 6 && frame; i++)
+    {
+        if(kpeek64_checked(frame + 8, &shared_area.gp_probe.ret[i])
+        || kpeek64_checked(frame, &frame))
+            break;
+    }
+    __atomic_store_n(&shared_area.gp_probe.seq, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
 static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 {
+    if(uelf_is_no_tf())
+    {
+        if(try_handle_aslr_notf_return(regs))
+            return 1;
+        if(try_handle_fpkg_p2_return(regs))
+            return 1;
+        if(try_handle_aslr_notf_gp(regs))
+            return 1;
+        if(try_handle_gp_probe(regs))
+            return 1;
+    }
     if(rip == (uint64_t)sceSblServiceMailbox)
         return try_handle_mailbox_trap(regs);
     if(is_fpkg_trap_rip(rip))
@@ -337,36 +525,61 @@ void handle(uint64_t* regs)
     METRIC_INC(handle_entries);
     const int initial_from_user = !!(regs[CS] & 3);
     const int initial_from_copyio = !!(regs[EFLAGS] & 0x40000);
+    const uint64_t initial_eflags = regs[EFLAGS];
     const uint64_t rip = regs[RIP];
     if(initial_from_user)
         METRIC_INC(handle_from_userspace_entries);
     if(!initial_from_user)
         regs[EFLAGS] |= 0x10000; //RF
+#ifndef FREEBSD
+    if(uelf_is_no_tf())
+    {
+        // Acquisitions by other paths consume the poison, so every UELF entry re-plants it while an FPKG syscall has it armed.
+        fpkg_p2_rearm();
+        // A handover or heal leaves "auth sm sx" natively free; re-plant the hook as soon as anything enters UELF.
+        fself_p3_rearm();
+        aslr_notf_rearm();
+    }
+#endif
     if(__builtin_expect(!initial_from_user && !initial_from_copyio, 1)
     && __builtin_expect(rip != (uint64_t)syscall_before && rip != (uint64_t)doreti_iret, 1)
     && __builtin_expect(intno != 3, 1))
     {
 #ifndef FREEBSD
-        handle_kernel_trap_fast(regs, rip);
+        const int handled = handle_kernel_trap_fast(regs, rip);
 #else
-        handle_generic_decrypt_trap(regs);
+        const int handled = handle_generic_decrypt_trap(regs);
 #endif
+        if(__builtin_expect(!handled && intno == 13, 0))
+        {
+            // RF does not suppress #GP on x86-64: returning with RF=1 would retry
+            // the same faulting instruction forever instead of panicking cleanly.
+#ifndef FREEBSD
+            KLOGK(KLOGK_URGENT, "unhandled kernel #GP rip=%lx errc=%lx rsp=%lx",
+                  rip, regs[ERRC], regs[RSP]);
+#endif
+            regs[EFLAGS] = initial_eflags;
+            goto from_userspace;
+        }
         RETURN_HANDLE();
     }
     else if(!initial_from_user && !initial_from_copyio
          && intno == 3 && kpeek64(regs[RSP]) == (uint64_t)syscall_after)
     {
-        uint64_t frame = kpeek64(regs[RDI]+td_frame);
+        uint64_t frame = kpeek64(regs[RDI] + td_frame);
         uint32_t sysno = (uint32_t)kpeek64(frame + iret_rax);
+        // Indirect syscall(N, ...) / __syscall(N, ...) keep tf_rax == 0 or 198
+        // while cpu_fetch_syscall_args dispatches sv_table[tf_rdi].sy_call.
         if(sysno == SYS_syscall || sysno == SYS___syscall)
             sysno = (uint32_t)kpeek64(frame + iret_rdi);
-        uint64_t proc = kpeek64(regs[RDI]+td_proc);
+        uint64_t proc = kpeek64(regs[RDI] + td_proc);
         uint64_t proc_sysent = kpeek64(proc + (uint64_t)p_sysent);
-        uint32_t sv_size = (uint32_t)kpeek64(proc_sysent);
-        if(sysno >= sv_size)
-            sysno = 0;
         int is_ps4 = (proc_sysent == (uint64_t)sysentvec_ps4);
-        const uint64_t stock_sysent = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + sysno * sizeof(struct sysent);
+        uint32_t sv_size = 0;
+        if(copy_u32_from_kernel(&sv_size, proc_sysent + __builtin_offsetof(struct sysentvec, sv_size))
+        || !sv_size || sysno >= sv_size)
+            sysno = 0;
+        const uint64_t stock_sysent = (uint64_t)(is_ps4 ? sysents_ps4 : sysents) + (uint64_t)sysno * sizeof(struct sysent);
         regs[RAX] = stock_sysent;
         regs[RIP] = kpeek64(stock_sysent + __builtin_offsetof(struct sysent, sy_call));
         const uint64_t stock_call = regs[RIP];

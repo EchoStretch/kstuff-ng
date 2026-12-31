@@ -30,7 +30,7 @@ body:
     attributes:
       label: Affected Firmwares / Console Types
       description: Which firmware range or console types (Retail/TestKit/DevKit) does this apply to?
-      placeholder: "e.g. All supported (1.00-13.60), or 12.00-13.60 Retail"
+      placeholder: "e.g. All supported (1.00-14.42), or 12.00-13.60 Retail"
     validations:
       required: true
 

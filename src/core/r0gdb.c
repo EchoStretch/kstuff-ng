@@ -9,12 +9,18 @@
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/thr.h>
+#include <machine/sysarch.h>
 #include <signal.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/ip6.h>
 #include "r0gdb.h"
+#include "diag.h"
 #include "offsets.h"
 #include "../../include/r0gdb-bootstrap.h"
+
+// DIAG: bisect the first r0gdb_kfncall (kmalloc) which crashes before H2b.
+extern void klog_printf(const char* fmt, ...);
 
 static inline int gettid(void)
 {
@@ -173,7 +179,11 @@ ssize_t copyout(void* dst, uint64_t src, size_t count)
     getpid(); //leaks td_retval offset
     volatile double x = 1; //makes sure PCB_FPUINITDONE is set
     x += 1;
-    return read(the_pipe[0], dst, count);
+    ssize_t r = read(the_pipe[0], dst, count);
+    /* reset pipe to empty (cnt=0) so the dangling kernel buffer ptr left by the
+     * copyout isn't dereferenced by a later kernel callout -> async panic (14.00). */
+    kwrite20(rpipe, 0, 0x4000000000000000, 0);
+    return r;
 }
 
 ssize_t copyin(uint64_t dst, const void* src, size_t count)
@@ -194,26 +204,69 @@ static uint64_t get_thread(void)
     return 0;
 }
 
-static int bind_to_some_cpu(int skip)
+static uint8_t og_affinity[16];
+static int have_og_affinity = 0;
+
+static int bind_to_some_cpu(int skip, int *get_rv_out, int *get_err_out,
+                            uint64_t *mask_lo_out, uint32_t *fail_mask_out,
+                            int *last_err_out)
 {
+    int tid = gettid();
     uint8_t affinity[16] = {0};
-    cpuset_getaffinity(3, 1, gettid(), 16, (void*)affinity);
-    int i = 0;
-    while(i < 16 && !affinity[i])
-        i++;
-    for(int j = 0; j < skip; j++)
-    {
-        affinity[i] &= ~(affinity[i] ^ (affinity[i] - 1));
-        while(i < 16 && !affinity[i])
-            i++;
-    }
-    if(i == 16)
+    errno = 0;
+    int get_rv = cpuset_getaffinity(3, 1, tid, sizeof(affinity), (void*)affinity);
+    int get_err = errno;
+    uint64_t mask_lo = 0;
+    memcpy(&mask_lo, affinity, sizeof(mask_lo));
+
+    if(get_rv_out)
+        *get_rv_out = get_rv;
+    if(get_err_out)
+        *get_err_out = get_err;
+    if(mask_lo_out)
+        *mask_lo_out = mask_lo;
+    if(fail_mask_out)
+        *fail_mask_out = 0;
+    if(last_err_out)
+        *last_err_out = 0;
+
+    if(get_rv != 0)
         return -1;
-    affinity[i] &= (affinity[i] ^ (affinity[i] - 1));
-    i++;
-    while(i < 16)
-        affinity[i++] = 0;
-    return cpuset_setaffinity(3, 1, gettid(), 16, (void*)affinity);
+
+    uint32_t fail_mask = 0;
+    int last_err = 0;
+    int skipped = 0;
+    for(int bit = 0; bit < (int)(sizeof(affinity) * 8); bit++)
+    {
+        if(!(affinity[bit / 8] & (1u << (bit % 8))))
+            continue;
+        if(skipped < skip)
+        {
+            skipped++;
+            continue;
+        }
+        uint8_t cand[16] = {0};
+        cand[bit / 8] = (uint8_t)(1u << (bit % 8));
+        errno = 0;
+        if(cpuset_setaffinity(3, 1, tid, sizeof(cand), (void*)cand) == 0)
+        {
+            if(!have_og_affinity)
+            {
+                memcpy(og_affinity, affinity, sizeof(og_affinity));
+                have_og_affinity = 1;
+            }
+            return 0;
+        }
+        last_err = errno;
+        if(bit < 32)
+            fail_mask |= (1u << bit);
+    }
+
+    if(fail_mask_out)
+        *fail_mask_out = fail_mask;
+    if(last_err_out)
+        *last_err_out = last_err;
+    return -1;
 }
 
 void run_in_kernel(struct regs*);
@@ -258,10 +311,19 @@ static int find_current_tss_cpu(void)
     return -1;
 }
 
+// Write only the IST slots: the scheduler updates rsp0 on every switch, and putting back a stale one corrupts another thread's kernel stack.
+static void write_tss_ists(uint64_t tss, uint64_t ist3, uint64_t ist4, uint64_t ist6)
+{
+    uint64_t ist34[2] = {ist3, ist4};
+    copyin(tss + 0x34, ist34, sizeof(ist34)); // IST3, IST4
+    copyin(tss + 0x4c, &ist6, sizeof(ist6));  // IST6
+}
+
 static int r0gdb_setup(void)
 {
     if(init_run)
         return 0;
+    static unsigned int setup_fail_logged;
     //mlock all our code & data
     const size_t image_size = (size_t)((uintptr_t)_end - (uintptr_t)_start);
     mlock(_start, image_size);
@@ -269,11 +331,34 @@ static int r0gdb_setup(void)
         *(volatile char*)(_start+i);
     // Keep the tracing thread on one allowed scheduler CPU, then derive its
     // APIC/TSS slot from pcpu instead of assuming a fixed CPU-to-APIC map.
-    if(bind_to_some_cpu(0))
+    // On early boot, lower CPUs (e.g. 0-8) can return EPERM even when
+    // cpuset_getaffinity reports 0xffff, so try every bit in the mask.
+    int bind_get_rv = 0, bind_get_err = 0, bind_last_err = 0;
+    uint64_t bind_mask_lo = 0;
+    uint32_t bind_fail_mask = 0;
+    if(bind_to_some_cpu(0, &bind_get_rv, &bind_get_err, &bind_mask_lo,
+                        &bind_fail_mask, &bind_last_err))
+    {
+        if(!(setup_fail_logged & 1u))
+        {
+            setup_fail_logged |= 1u;
+            klog_printf("kstuff-ng: r0gdb_setup: bind_to_some_cpu failed (tid=%d get_rv=%d get_err=%d mask=0x%lx fail_mask=0x%x last_err=%d)\n",
+                gettid(), bind_get_rv, bind_get_err, (unsigned long)bind_mask_lo,
+                bind_fail_mask, bind_last_err);
+        }
         return -1;
+    }
     int active_cpu = find_current_tss_cpu();
     if(active_cpu < 0)
+    {
+        if(!(setup_fail_logged & 2u))
+        {
+            setup_fail_logged |= 2u;
+            klog_printf("kstuff-ng: r0gdb_setup: find_current_tss_cpu failed (tid=%d thread=0x%lx)\n",
+                gettid(), (unsigned long)get_thread());
+        }
         return -1;
+    }
     //resolve addresses
     iret = offsets.doreti_iret;
     volatile uint64_t add_rsp_0xe8_iret = offsets.add_rsp_iret;
@@ -283,27 +368,37 @@ static int r0gdb_setup(void)
         if(!gadget_stacks[cpu])
             gadget_stacks[cpu] = kmalloc(R0GDB_GADGET_STACK_SIZE);
         if(!gadget_stacks[cpu])
+        {
+            if(!(setup_fail_logged & 4u))
+            {
+                setup_fail_logged |= 4u;
+                klog_printf("kstuff-ng: r0gdb_setup: gadget_stack alloc failed (cpu=%d pktopts=0x%lx)\n",
+                    cpu, (unsigned long)victim_pktopts);
+            }
             return -1;
+        }
         for(int previous = 0; previous < cpu; previous++)
             if(gadget_stacks[previous] == gadget_stacks[cpu])
+            {
+                if(!(setup_fail_logged & 8u))
+                {
+                    setup_fail_logged |= 8u;
+                    klog_printf("kstuff-ng: r0gdb_setup: duplicate gadget_stack (cpu=%d prev=%d addr=0x%lx)\n",
+                        cpu, previous, (unsigned long)gadget_stacks[cpu]);
+                }
                 return -1;
+            }
         initialize_gadget_stack(gadget_stacks[cpu]);
     }
     for(int cpu = 0; cpu < R0GDB_CPU_COUNT; cpu++)
     {
         uint64_t tss_for_cpu = offsets.tss_array + cpu * 0x68;
         uint64_t gadget_stack = gadget_stacks[cpu];
-        char utss[0x68];
-        copyout(utss, tss_for_cpu, 0x68);
-        og_tss[cpu][0] = *(volatile uint64_t*)(utss+0x34);
-        og_tss[cpu][1] = *(volatile uint64_t*)(utss+0x3c);
-        og_tss[cpu][2] = *(volatile uint64_t*)(utss+0x4c);
+        copyout(og_tss[cpu], tss_for_cpu + 0x34, 16);
+        copyout(&og_tss[cpu][2], tss_for_cpu + 0x4c, 8);
         if(cpu == active_cpu)
-            kstack = *(volatile uint64_t*)(utss+0x3c) - 0x28;
-        *(volatile uint64_t*)(utss+0x34) = gadget_stack + 0xe0;
-        *(volatile uint64_t*)(utss+0x3c) = gadget_stack + 0x1f0;
-        *(volatile uint64_t*)(utss+0x4c) = gadget_stack + 0x440;
-        copyin(tss_for_cpu, utss, 0x68);
+            kstack = og_tss[cpu][1] - 0x28;
+        write_tss_ists(tss_for_cpu, gadget_stack + 0xe0, gadget_stack + 0x1f0, gadget_stack + 0x440);
     }
     uint64_t active_stack = gadget_stacks[active_cpu];
     kframe = active_stack + 0x1c8;
@@ -332,29 +427,173 @@ static int r0gdb_setup(void)
     gate[4] = 6;
     copyin(offsets.idt+179*16, gate, 16);
     init_run = 1;
+    LOAD_LOG("kstuff-ng: DIAG SET_OK r0gdb_setup done (idt gates installed)\n"); diag_settle(150000);
     return 0;
 }
 
-void r0gdb_cleanup(void)
+static void r0gdb_restore_gates(void)
 {
-    if (!init_run)
-        return;
-    r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
-
     for(int cpu = 0; cpu < R0GDB_CPU_COUNT; cpu++)
     {
         uint64_t tss_for_cpu = offsets.tss_array + cpu * 0x68;
-        char utss[0x68];
-        copyout(utss, tss_for_cpu, 0x68);
-        *(volatile uint64_t*)(utss+0x34) = og_tss[cpu][0];
-        *(volatile uint64_t*)(utss+0x3c) = og_tss[cpu][1];
-        *(volatile uint64_t*)(utss+0x4c) = og_tss[cpu][2];
-        copyin(tss_for_cpu, utss, 0x68);
+        write_tss_ists(tss_for_cpu, og_tss[cpu][0], og_tss[cpu][1], og_tss[cpu][2]);
     }
 
     copyin(offsets.idt+1*16, og_idt1, 16);
     copyin(offsets.idt+9*16, og_idt9, 16);
     copyin(offsets.idt+179*16, og_idt179, 16);
+}
+
+static int set_user_gsbase(uint64_t base);
+static __attribute__((noinline)) int set_user_gsbase_swap(uint64_t base, uint64_t* prev_out, int* have_prev_out);
+static int restore_user_gsbase(uint64_t base);
+
+// 14.xx never delivers a kernel-mode #DB, so return to user by ret into add_rsp_iret with the user iret frame placed 0xe8 above it.
+static void run_in_kernel_rop(struct regs* regs, uint64_t chain)
+{
+    uint64_t tail = offsets.add_rsp_iret;
+    copyin(chain, &tail, sizeof(tail));
+    uint64_t saved_uretframe = uretframe;
+    uretframe = chain + 8 + 0xe8;
+    regs->rsp = chain;
+    regs->eflags = 0x2;
+    run_in_kernel(regs);
+    uretframe = saved_uretframe;
+}
+
+int r0gdb_rop_mode(void)
+{
+    static int mode = -1;
+    if(mode < 0)
+    {
+        uint32_t ver = r0gdb_get_fw_version();
+        if(ver == 0)
+            return 0;
+        mode = (ver >> 16) >= 0x1400;
+    }
+    return mode;
+}
+
+// The chain sits deep in our own kernel stack: uma needs more room than an IST page, and the copyin syscalls run before int9 never reach that far down.
+static uint64_t rop_kfncall(uint64_t fn, const uint64_t* args)
+{
+    static int cpu = -1;
+    if(r0gdb_setup())
+        return 0;
+    if(cpu < 0)
+    {
+        int found = find_current_tss_cpu();
+        if(found < 0)
+            return 0;
+        cpu = found;
+    }
+    uint64_t rsp0 = 0;
+    if(copyout(&rsp0, offsets.tss_array + (uint64_t)cpu * 0x68 + 4, sizeof(rsp0)) != sizeof(rsp0) || !rsp0)
+        return 0;
+    uint64_t saved_gsbase = 0;
+    int have_saved_gs = 0;
+    // int9 enters ring 0 without swapgs, so kernel code runs on the user GS base.
+    if(set_user_gsbase_swap(offsets.pcpu_array + (uint64_t)cpu * R0GDB_PCPU_STRIDE_7_PLUS,
+                            &saved_gsbase, &have_saved_gs))
+        return 0;
+    struct regs regs = {0};
+    regs.rip = fn;
+    regs.rdi = args[0];
+    regs.rsi = args[1];
+    regs.rdx = args[2];
+    regs.rcx = args[3];
+    regs.r8 = args[4];
+    regs.r9 = args[5];
+    run_in_kernel_rop(&regs, ((rsp0 - 0x2000) & ~0xfull) | 8);
+    if(have_saved_gs)
+        (void)restore_user_gsbase(saved_gsbase);
+    return regs.rax;
+}
+
+static int restore_allowed_affinity_subset(int tid, const uint8_t target[16],
+                                           uint64_t *allowed_lo_out,
+                                           int *last_err_out)
+{
+    uint8_t allowed[16] = {0};
+    int ok_count = 0;
+    int last_err = 0;
+
+    for(int bit = 0; bit < (int)(sizeof(allowed) * 8); bit++)
+    {
+        if(!(target[bit / 8] & (1u << (bit % 8))))
+            continue;
+        uint8_t cand[16] = {0};
+        cand[bit / 8] = (uint8_t)(1u << (bit % 8));
+        errno = 0;
+        if(cpuset_setaffinity(3, 1, tid, sizeof(cand), (void*)cand) == 0)
+        {
+            allowed[bit / 8] |= cand[bit / 8];
+            ok_count++;
+        }
+        else
+        {
+            last_err = errno;
+        }
+    }
+
+    if(allowed_lo_out)
+        memcpy(allowed_lo_out, allowed, sizeof(*allowed_lo_out));
+
+    if(ok_count == 0)
+    {
+        if(last_err_out)
+            *last_err_out = last_err;
+        return -1;
+    }
+
+    if(ok_count == 1)
+        return 0;
+
+    errno = 0;
+    if(cpuset_setaffinity(3, 1, tid, sizeof(allowed), (void*)allowed) == 0)
+        return 0;
+
+    if(last_err_out)
+        *last_err_out = errno;
+    return -1;
+}
+
+void r0gdb_restore_affinity(void)
+{
+    if(!have_og_affinity)
+        return;
+    int tid = gettid();
+    errno = 0;
+    if(cpuset_setaffinity(3, 1, tid, sizeof(og_affinity), (void*)og_affinity) != 0)
+    {
+        int direct_err = errno;
+        uint64_t allowed_lo = 0;
+        int fb_err = 0;
+        if(restore_allowed_affinity_subset(tid, og_affinity, &allowed_lo, &fb_err) != 0)
+        {
+            uint64_t mask_lo = 0;
+            memcpy(&mask_lo, og_affinity, sizeof(mask_lo));
+            klog_printf("kstuff-ng: r0gdb_restore_affinity failed (tid=%d mask=0x%lx err=%d allowed=0x%lx fb_err=%d)\n",
+                tid, (unsigned long)mask_lo, direct_err,
+                (unsigned long)allowed_lo, fb_err);
+            return;
+        }
+    }
+    have_og_affinity = 0;
+}
+
+void r0gdb_cleanup(void)
+{
+    if (!init_run)
+    {
+        r0gdb_restore_affinity();
+        return;
+    }
+    // ROP mode never cleared TF from SFMASK, so there is nothing to put back.
+    if(!r0gdb_rop_mode())
+        r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
+    r0gdb_restore_gates();
+    r0gdb_restore_affinity();
 }
 
 uint64_t r0gdb_rdmsr(uint32_t ecx)
@@ -382,6 +621,17 @@ void r0gdb_wrmsr(uint32_t ecx, uint64_t value)
 
 uint64_t r0gdb_read_cr3(void)
 {
+    if(r0gdb_rop_mode())
+    {
+        // savectx entered at its cr0 read stores cr0-cr4 (cr3 at +0x68) into rdi and returns; it sits in the entry region whose offsets match across 14.xx.
+        static uint64_t ctx;
+        if(!ctx)
+            ctx = kmalloc(0x200);
+        uint64_t args[6] = {ctx};
+        if(!ctx || !rop_kfncall(kdata_base - 0xa95c0d, args))
+            return 0;
+        return kread8(ctx + 0x68);
+    }
     struct regs regs = {0};
     regs.rip = offsets.mov_rax_cr3;
     regs.rsp = kstack;
@@ -389,6 +639,72 @@ uint64_t r0gdb_read_cr3(void)
     run_in_kernel(&regs);
     return regs.rax;
 }
+
+#if KSTUFF_RIK_PROBE
+// Bisects kernel exec on 14.00 without #DB: int9 trampoline, ROP return, kernel GS, then a real kernel malloc.
+int r0gdb_rik_probe(void)
+{
+    if(r0gdb_setup())
+        return -1;
+    klog_printf("kstuff-ng: RIK0 setup ok kstack=0x%lx kframe=0x%lx uretframe=0x%lx iret=0x%lx\n",
+        (unsigned long)kstack, (unsigned long)kframe, (unsigned long)uretframe, (unsigned long)iret); diag_settle(150000);
+
+    // No TF: doreti's iretq consumes uretframe straight back to user, so only int9 + IST3 + the trampoline run.
+    struct regs regs = {0};
+    regs.rip = offsets.doreti_iret;
+    regs.rsp = uretframe;
+    regs.eflags = 0x2;
+    run_in_kernel(&regs);
+    klog_printf("kstuff-ng: RIK1 int9 trampoline ok (no #DB)\n"); diag_settle(150000);
+
+    // The chain lives on the active CPU's original #DB IST stack, unused while r0gdb owns IST4; kstack is 8 mod 16 so callees see a normal entry alignment.
+    uint64_t chain = kstack - 0x800;
+    memset(&regs, 0, sizeof(regs));
+    regs.rip = offsets.wrmsr_ret + 2; /* bare ret */
+    regs.rax = 0x1111;
+    run_in_kernel_rop(&regs, chain);
+    klog_printf("kstuff-ng: RIK2 ROP return ok rax=0x%llx (expect 0x1111)\n", regs.rax); diag_settle(150000);
+
+    // int9 enters CPL0 without swapgs, so kernel code sees the user GS base; point it at our CPU's pcpu.
+    int cpu = find_current_tss_cpu();
+    uint64_t pcpu = offsets.pcpu_array + (uint64_t)cpu * R0GDB_PCPU_STRIDE_7_PLUS;
+    if(cpu < 0 || set_user_gsbase(pcpu))
+    {
+        klog_printf("kstuff-ng: RIK3 set_user_gsbase failed cpu=%d\n", cpu); diag_settle(150000);
+        r0gdb_restore_gates();
+        init_run = 0;
+        return -2;
+    }
+    klog_printf("kstuff-ng: RIK3 user gsbase=pcpu cpu=%d pcpu=0x%lx curthread=0x%lx\n",
+        cpu, (unsigned long)pcpu, (unsigned long)kread8(pcpu)); diag_settle(150000);
+
+    memset(&regs, 0, sizeof(regs));
+    regs.rip = offsets.wrmsr_ret + 2;
+    run_in_kernel_rop(&regs, chain);
+    klog_printf("kstuff-ng: RIK4 ROP return with kernel gs ok\n"); diag_settle(150000);
+
+    // The IST page may be too shallow for uma, so run malloc on our own kernel stack, deep enough that the copyin syscalls before int9 can't reach the chain.
+    uint64_t rsp0 = 0;
+    copyout(&rsp0, offsets.tss_array + (uint64_t)cpu * 0x68 + 4, sizeof(rsp0));
+    uint64_t td_chain = ((rsp0 - 0x2000) & ~0xfull) | 8;
+    klog_printf("kstuff-ng: RIK7 rsp0=0x%lx td_chain=0x%lx\n", (unsigned long)rsp0, (unsigned long)td_chain); diag_settle(150000);
+    for(int i = 0; i < 2; i++)
+    {
+        memset(&regs, 0, sizeof(regs));
+        regs.rip = offsets.malloc;
+        regs.rdi = 0x100;
+        regs.rsi = offsets.M_something;
+        regs.rdx = 1; /* M_NOWAIT: IF is clear for the whole call */
+        run_in_kernel_rop(&regs, td_chain);
+        klog_printf("kstuff-ng: RIK8.%d kernel malloc(0x100) = 0x%llx\n", i, regs.rax); diag_settle(150000);
+    }
+
+    r0gdb_restore_gates();
+    init_run = 0;
+    klog_printf("kstuff-ng: RIK6 gates restored\n"); diag_settle(150000);
+    return 0;
+}
+#endif
 
 uint64_t trace_frame_size = 168;
 uint64_t trace_base;
@@ -408,7 +724,9 @@ static int r0gdb_trace(size_t trace_size)
     {
         if(r0gdb_setup())
             goto fail_trace_setup;
+        LOAD_LOG("kstuff-ng: DIAG TRC_SETUP_OK calling first run_in_kernel (wrmsr MSR_SF_MASK)\n"); diag_settle(150000);
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) & -0x101);
+        LOAD_LOG("kstuff-ng: DIAG TRC_MSR_OK run_in_kernel works\n"); diag_settle(150000);
         char* stack = mmap(0, 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
         if(stack == MAP_FAILED)
             goto fail_trace_setup;
@@ -569,6 +887,8 @@ uint64_t r0gdb_kfncall(uint64_t fn, ...)
     for(int i = 0; i < 6; i++)
         fncall_args[i] = va_arg(args, uint64_t);
     va_end(args);
+    if(r0gdb_rop_mode())
+        return rop_kfncall(fn, fncall_args);
     fncall_fn = fn;
     if(r0gdb_instrument(0))
         return 0;
@@ -591,17 +911,35 @@ uint64_t r0gdb_kmalloc(size_t sz)
     return r0gdb_kfncall(offsets.malloc, sz, offsets.M_something, 1 /* M_NOWAIT */);
 }
 
-static int set_user_gsbase(uint64_t base) 
+static __attribute__((noinline)) int set_user_gsbase_swap(uint64_t base, uint64_t* prev_out, int* have_prev_out)
 {
     // unlike sysarch(AMD64_SET_GSBASE), setcontext does not check if the base is below VM_MAXUSER_ADDRESS
     uint64_t data[0x4c0 / 8];
     volatile int resumed = 0;
+
+    if (have_prev_out)
+        *have_prev_out = 0;
 
     if (getcontext((void*)data))
         return -1;
 
     if (resumed)
         return 0;
+
+    if (prev_out)
+    {
+        if (data[0xd0 / 8] & 2)
+        {
+            *prev_out = data[0x488 / 8];
+            if (have_prev_out)
+                *have_prev_out = 1;
+        }
+        else if (sysarch(AMD64_GET_GSBASE, prev_out) == 0)
+        {
+            if (have_prev_out)
+                *have_prev_out = 1;
+        }
+    }
 
     resumed = 1;
     data[0xd0 / 8] |= 2;     // mc_flags |= _MC_HASBASES
@@ -611,6 +949,18 @@ static int set_user_gsbase(uint64_t base)
         return -1;
 
     __builtin_unreachable();
+}
+
+static int set_user_gsbase(uint64_t base)
+{
+    return set_user_gsbase_swap(base, 0, 0);
+}
+
+static int restore_user_gsbase(uint64_t base)
+{
+    if (base < 0x0000800000000000ull && sysarch(AMD64_SET_GSBASE, &base) == 0)
+        return 0;
+    return set_user_gsbase(base);
 }
 
 static uint64_t syscall_cfi_table_traced_sy_call = 0;
@@ -868,7 +1218,10 @@ int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d)
      * kdata anchor.  They differ by 0x1010000.  Firmware 3.00+ uses the same
      * anchor on both sides.
      */
-    if((r0gdb_get_fw_version() >> 16) <= 0x270)
+    uint32_t ver = r0gdb_get_fw_version();
+    if(!ver)
+        return -1;
+    if((ver >> 16) <= 0x270)
         kdata_base -= 0x1010000;
     if(!set_offsets())
     {
@@ -880,9 +1233,14 @@ int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 //kernel_get_fw_version from sb's sdk
 uint32_t r0gdb_get_fw_version(void)
 {
+    static uint32_t cached = 0;
+    if(cached)
+        return cached;
     int mib[2] = {1, 46};
-    unsigned long size = sizeof(mib);
     unsigned int version = 0;
-    sysctl(mib, 2, &version, &size, 0, 0);
+    size_t size = sizeof(version);
+    if(sysctl(mib, 2, &version, &size, 0, 0) != 0 || size < sizeof(version) || version == 0)
+        return 0;
+    cached = version;
     return version;
 }

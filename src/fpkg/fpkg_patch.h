@@ -3,10 +3,6 @@
 
 #include <stdint.h>
 
-#ifndef FPKG_ENABLE_FW_14_PLUS
-#define FPKG_ENABLE_FW_14_PLUS 0
-#endif
-
 enum fpkg_patch_action {
     FPKG_PATCH_STATUS = 0,
     FPKG_PATCH_INSTALL,

@@ -5,23 +5,450 @@
 #ifndef KSTUFF_OBS
 #define KSTUFF_OBS 0
 #endif
+#ifndef KSTUFF_FSELF_P3_DENY
+#define KSTUFF_FSELF_P3_DENY 0
+#endif
+#ifndef KSTUFF_KLOGK
+#define KSTUFF_KLOGK 0
+#endif
+
+#if KSTUFF_KLOGK
+/*
+ * kern.msgbuf on PS5 is Sony's "nanobug:PRIVLOG" text ring, not msgbufp: the
+ * sysctl (14.22 handler 0xffffffff806ba270 -> 0xffffffff809c02f0) copies this
+ * 128 KiB ring under its spin mutex and returns [pos, end) + [0, pos) once it
+ * has wrapped.  Kernel printf and syscall 601 append through 0xffffffff809bfda0.
+ * kdata offsets are the same on 14.00 and 14.22 (checked in the 14.00 dump).
+ */
+/* kdata offsets, identical in the 14.22 code and the 14.00 .data dump. */
+enum {
+    /* struct mtx "nanobug:PRIVLOG" (spin): lo_name, lo_flags, lo_data, witness, owner word at +0x18. */
+    KLOGK_PL_MTX = 0x2d21cd0,
+    /* u64 total bytes ever appended (= wrap * size + pos), then u64 record index (bytes, += 20 per append). */
+    KLOGK_PL_TOTAL = 0x2d21d10,
+    /* char text[0x20000]: what kern.msgbuf returns. */
+    KLOGK_PL_TEXT = 0x2d29d30,
+    /* uint8_t rec[0x4000]: one 20-byte record per append, indexed mod 0x4000. */
+    KLOGK_PL_REC = 0x2d49d30,
+    /* u64 wrap count, u32 enabled, u32 pos (0..0x20000 inclusive). */
+    KLOGK_PL_META = 0x2d5dd70,
+    /* uint32_t bitmap[0x200]: bit i set iff rec[i] starts a record. */
+    KLOGK_PL_BITMAP = 0x2d7ddd0,
+    KLOGK_PL_TEXT_SIZE = 0x20000,
+    KLOGK_PL_REC_SIZE = 0x4000,
+    KLOGK_PL_BITMAP_SIZE = KLOGK_PL_REC_SIZE / 8,
+    KLOGK_PL_REC_LEN = 20,
+    KLOGK_MTX_WORD = 0x18,
+};
+#define KLOGK_MTX_UNOWNED 4ull
+/* "nanobug:" "PRIVLOG\0" */
+#define KLOGK_PL_NAME0 0x3a6775626f6e616eull
+#define KLOGK_PL_NAME1 0x00474f4c56495250ull
+
+/* Refusal bits (kstuff_klogk.refused); the userland proof in core_main uses bits 0-11 for the same facts. */
+enum {
+    KLOGK_REFUSE_TRANSLATE = 1 << 12,   /* a page of the mutex/meta/text/rec/bitmap did not translate into DMEM */
+    KLOGK_REFUSE_POS = 1 << 13,         /* pos > 0x20000 */
+    KLOGK_REFUSE_TOTAL = 1 << 14,       /* total != wrap * 0x20000 + pos */
+    KLOGK_REFUSE_RECIDX = 1 << 15,      /* record index not a multiple of 20 */
+    KLOGK_REFUSE_RECORD = 1 << 16,      /* last record: not b0 12 00, bitmap bit clear, or old_total + len != total */
+};
+
+struct kstuff_klogk_bucket
+{
+    uint64_t tokens;
+    uint64_t tsc;
+};
+
+/* 4 KiB pages spanned by each region (none is page aligned). */
+enum { KLOGK_TEXT_PAGES = KLOGK_PL_TEXT_SIZE / 4096 + 1, KLOGK_REC_PAGES = KLOGK_PL_REC_SIZE / 4096 + 1,
+       KLOGK_BITMAP_PAGES = 2 };
+
+struct kstuff_klogk
+{
+    /* kdata base, published by kstuff after proving the PRIVLOG layout; 0 keeps UELF lines off. */
+    uint64_t kdata;
+    /* 0 unresolved, 1 ready, 2 refused (see `refused`). */
+    uint64_t state;
+    uint64_t refused;
+    /* DMEM offsets of the mutex owner word, total/recidx, meta, and of each page of text, rec and bitmap. */
+    uint64_t lock_pa;
+    uint64_t total_pa;
+    uint64_t meta_pa;
+    uint64_t text_pa[KLOGK_TEXT_PAGES];
+    uint64_t rec_pa[KLOGK_REC_PAGES];
+    uint64_t bitmap_pa[KLOGK_BITMAP_PAGES];
+    /* Line numbers handed out, dropped lines included: a gap in "kstuff-k: #n" is a drop. */
+    uint64_t seq;
+    uint64_t lines;
+    /* Drops: msg_lock still held after the bounded try; rate limit; refused or changed header. */
+    uint64_t busy;
+    uint64_t rate;
+    uint64_t bad;
+    /* Token buckets per class (KLOGK_ROUTINE, KLOGK_URGENT, KLOGK_BULK). */
+    struct kstuff_klogk_bucket buckets[3];
+    /* Last pass-through (td ^ site) and how many times in a row it repeated. */
+    uint64_t bulk_last;
+    uint64_t bulk_repeats;
+};
+#endif
+
+/* Concurrent in-flight cleanup_a53io_pkg_keys handshakes (each owns one slot-tagged mtx poison). */
+enum { SHARED_FPKG_CLEANUP_SLOTS = 8 };
+
+struct kstuff_fpkg_cleanup_slot
+{
+    /* 0 free, 1 claimed, else (gen << 51) | pa (8-byte aligned physical offset). */
+    uint64_t word_pa;
+    uint64_t ctx;
+    uint64_t td;
+    /* Monotonic per-slot generation surviving release; prevents stale-fault ABA on slot reuse. */
+    uint64_t gen;
+};
+
+/* Non-canonical owner planted in a free sx lock word: the next acquirer's owner-state read faults with #GP. Tag differs from the 0xdeb7 crypt poison. */
+#define KSTUFF_GP_PROBE_POISON 0xdeb6c0ffee000000ull
+
+/* Filled by UELF on the first lock-owner fault and polled by kstuff's main thread, which klogs it. */
+struct kstuff_gp_probe
+{
+    uint64_t lock;
+    uint64_t seq;
+    uint64_t rip;
+    uint64_t reg;
+    uint64_t rbx;
+    uint64_t rbp;
+    uint64_t rsp;
+    uint64_t thread;
+    uint64_t ret[6];
+    /* FPKG syscalls holding SblPfs:sx armed (one per scope, see kstuff_fpkg_scope.p2_armed); the lock is re-poisoned while nonzero. */
+    uint64_t armed;
+    /* DMEM offset of lock+0x18, cached at arm time so re-poisoning needs no page walk. */
+    uint64_t lock_word_pa;
+    /* Hijacked return slots not yet consumed by their #GP. */
+    uint64_t p2_pending;
+    uint64_t p2_hijacks;
+    uint64_t p2_emulated;
+    /* Bitmask of the last failed P2 emulation (see fpkg.c), relayed to klog. */
+    uint64_t p2_last_failure;
+    /* "kms" sx guarding the A53 key-index bitmap at +0x88; published by kstuff only after a name and bitmap check, 0 disables the index hooks. */
+    uint64_t idx_lock;
+    /* DMEM offsets of idx_lock+0x18 and of bitmap qword 3 (indices 0xc0..0xff, qword 4 follows on the same page). */
+    uint64_t idx_lock_word_pa;
+    uint64_t idx_bitmap_pa;
+    /* Bit 0/1/2: indices 0xfe/0xff/0x100 currently taken out of the allocator by kstuff. */
+    uint64_t idx_reserved;
+    uint64_t idx_gp_hits;
+    uint64_t idx_emulated;
+    /* Reserved indices a native put had freed and kstuff took back. */
+    uint64_t idx_rereserved;
+    /* Bitmask of the last index-hook failure (see fpkg.c), relayed to klog. */
+    uint64_t idx_last_failure;
+    /* Same as armed, for "kms". */
+    uint64_t idx_armed;
+    /* Lifetime counters: scope arms/disarms that changed a lock bit, and P2 syscall exit hooks that fired. */
+    uint64_t arm_calls;
+    uint64_t disarm_calls;
+    uint64_t exit_hooks;
+    /* Poison #GPs per lock, and how many came from threads without that lock armed in their scope. */
+    uint64_t sbl_gp_hits;
+    uint64_t sbl_foreign;
+    uint64_t idx_foreign;
+    /* Poisoned or HELD words a waiter had flagged, rewritten to "free with waiters" so the next owner wakes them. */
+    uint64_t heals;
+    /* TSC of the last poison restore per lock (SblPfs, kms); re-poisoning waits briefly so the faulting spinner can take the free word. */
+    uint64_t restore_tsc[2];
+    /* cleanup_a53io_pkg_keys handshakes: per-slot DMEM offset of the poisoned a53io ctx mutex word (0 free, 1 claimed, >=8 live), its ctx and the unmounting thread. */
+    struct kstuff_fpkg_cleanup_slot cleanup_slots[SHARED_FPKG_CLEANUP_SLOTS];
+    uint64_t cleanup_planted;
+    uint64_t cleanup_emulated;
+    uint64_t cleanup_last_failure;
+};
+
+/* Planted over verifyImage's sx_xlock return slot; its `ret` then raises #GP. Tag differs from the 0xdeb6 lock and 0xdeb7 crypt poisons. */
+#define KSTUFF_FPKG_P2_TAG 0xdeb5c0ffee000000ull
+/* Planted over sceSblPfsClearKey's sx_xlock return slot; the low bit keeps it apart from verifyImage's tag so each resumes at its own real return. */
+#define KSTUFF_FPKG_P2_CLEAR_TAG (KSTUFF_FPKG_P2_TAG | 1)
+/* Planted over verifySuperBlock's sx_xlock return slot for GAME_MOUNT. */
+#define KSTUFF_FPKG_P2_SUPER_TAG (KSTUFF_FPKG_P2_TAG | 2)
+/* Planted over sceSblPfsClearKey's own return slot for a fake-key pair; the real return is in kstuff_fpkg_scope.p2_clear_return. */
+#define KSTUFF_FPKG_P2_CLEAR_RET_TAG (KSTUFF_FPKG_P2_TAG | 3)
+/* Planted in the free "kms" index-allocator sx while an FPKG nmount is in flight. */
+#define KSTUFF_IDX_LOCK_POISON 0xdeb4c0ffee000000ull
+/* get_xts_index/get_cmac_index return-slot tag; the low nibble names the getter so the real return survives lost bookkeeping. */
+#define KSTUFF_FPKG_P2_IDX_TAG 0xdeb3c0ffee000000ull
+/* Owner value while UELF itself holds "kms" to edit the bitmap; acquirers keep faulting until it is released, so it is never restored by the #GP handler. */
+#define KSTUFF_IDX_LOCK_HELD 0xdeb2c0ffee000000ull
+/* Owner planted in the a53io ctx mutex at ClearKey time; bits 8..10 encode the cleanup_slots index and bits 11..23 encode the slot generation while keeping mtx flag bits 0..3 (and 4..7) clear. */
+#define KSTUFF_CLEANUP_MTX_POISON 0xdeb1c0ffee000000ull
+#define KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT 8
+#define KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK (0x7ull << KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT)
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT 11
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_BITS 13
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_COUNT_MASK ((1ull << KSTUFF_CLEANUP_MTX_POISON_GEN_BITS) - 1)
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_MASK (KSTUFF_CLEANUP_MTX_POISON_GEN_COUNT_MASK << KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT)
+#define KSTUFF_CLEANUP_MTX_POISON_VAR_MASK (KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK | KSTUFF_CLEANUP_MTX_POISON_GEN_MASK)
+
+static inline uint64_t kstuff_cleanup_mtx_poison(int slot, uint64_t gen)
+{
+    return KSTUFF_CLEANUP_MTX_POISON
+         | (((uint64_t)slot << KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT)
+            & KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK)
+         | ((gen << KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT)
+            & KSTUFF_CLEANUP_MTX_POISON_GEN_MASK);
+}
+
+static inline int kstuff_is_cleanup_mtx_poison(uint64_t value)
+{
+    return (value & ~KSTUFF_CLEANUP_MTX_POISON_VAR_MASK) == KSTUFF_CLEANUP_MTX_POISON;
+}
+
+static inline int kstuff_cleanup_mtx_poison_slot(uint64_t value)
+{
+    return (int)((value & KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK)
+                 >> KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT);
+}
+
+static inline uint64_t kstuff_cleanup_mtx_poison_gen(uint64_t value)
+{
+    return (value & KSTUFF_CLEANUP_MTX_POISON_GEN_MASK)
+           >> KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT;
+}
+
+/* Outcomes of hijacked sceSblPfsClearKey lock returns, relayed to klog. */
+struct kstuff_fpkg_p2_clear_stats
+{
+    /* Synthetic FD/FC pair: forced to return 0 at the DR-era resume. */
+    uint64_t emulated;
+    /* Any other pair: stock ClearKey ran unchanged. */
+    uint64_t stock;
+};
+
+/* "auth sm sx" owner word while free and hooked: every authmgr acquirer's owner-state read faults into UELF. */
+#define KSTUFF_FSELF_P3_FREE 0xdeb0c0ffee000000ull
+/* Non-canonical owner planted in "application lock" during SYS_execve on 14.22-14.42. */
+#define KSTUFF_ASLR_LOCK_POISON 0xdeadc0ffee000000ull
+/* Planted over the exec_self_imgact return slot of the application-lock helper. */
+#define KSTUFF_ASLR_RET_TAG 0xdeacc0ffee000000ull
+
+enum { SHARED_ASLR_NOTF_SLOTS = 8 };
+
+struct kstuff_aslr_notf_slot
+{
+    uint64_t td;
+    uint64_t ret_slot;
+};
+
+/* No-TF ASLR disable (0x400000) via "application lock" during SYS_execve on 14.22-14.42. */
+struct kstuff_aslr_notf
+{
+    /* Published last; nonzero enables the hook. */
+    uint64_t lock;
+    uint64_t word_pa;
+    uint64_t guard;
+    uint64_t vop_fn;
+    uint64_t vop_str;
+    uint64_t armed;
+    uint64_t pending;
+    uint64_t restore_tsc;
+    uint64_t arm_calls;
+    uint64_t disarm_calls;
+    uint64_t gp_hits;
+    uint64_t hijacks;
+    uint64_t applied;
+    struct kstuff_aslr_notf_slot slots[SHARED_ASLR_NOTF_SLOTS];
+};
+/* Owner word while UELF holds "auth sm sx" for one authmgr call; contenders are parked on the shadow sx. */
+#define KSTUFF_FSELF_P3_HELD 0xdeafc0ffee000000ull
+/* Planted as a parked contender's sx_xlock owner value ([rbp-0x50] and r15): taking the shadow sx then faults at td_locks++, and writes this owner. */
+#define KSTUFF_FSELF_P3_WOKEN 0xdeaec0ffee000000ull
+
+/* Guard against silent upper-prefix collisions and canonical-range drift across UELF poison/return tags (including 0xdeb7 crypt/sysent poison). */
+#define KSTUFF_TAG_IN_BAND(t) \
+    ((((t) >> 47) != 0) && (((t) >> 47) != 0x1ffffu) && (((t) >> 54) == 0x37au))
+#define KSTUFF_TAG_BIT(t) (1ull << (((t) >> 48) & 0x3fu))
+_Static_assert(
+    KSTUFF_TAG_IN_BAND(0xdeb7ull << 48)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_GP_PROBE_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FPKG_P2_TAG)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_IDX_LOCK_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FPKG_P2_IDX_TAG)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_IDX_LOCK_HELD)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_CLEANUP_MTX_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FSELF_P3_FREE)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FSELF_P3_HELD)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FSELF_P3_WOKEN)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_ASLR_LOCK_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_ASLR_RET_TAG),
+    "all UELF poison and return tags must be non-canonical and inside 0xde80..0xdebf");
+_Static_assert(
+    (KSTUFF_TAG_BIT(0xdeb7ull << 48)
+     + KSTUFF_TAG_BIT(KSTUFF_GP_PROBE_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_TAG)
+     + KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_IDX_TAG)
+     + KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_HELD)
+     + KSTUFF_TAG_BIT(KSTUFF_CLEANUP_MTX_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_FREE)
+     + KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_HELD)
+     + KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_WOKEN)
+     + KSTUFF_TAG_BIT(KSTUFF_ASLR_LOCK_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_ASLR_RET_TAG))
+    == (KSTUFF_TAG_BIT(0xdeb7ull << 48)
+     | KSTUFF_TAG_BIT(KSTUFF_GP_PROBE_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_TAG)
+     | KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_IDX_TAG)
+     | KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_HELD)
+     | KSTUFF_TAG_BIT(KSTUFF_CLEANUP_MTX_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_FREE)
+     | KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_HELD)
+     | KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_WOKEN)
+     | KSTUFF_TAG_BIT(KSTUFF_ASLR_LOCK_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_ASLR_RET_TAG)),
+    "all UELF non-canonical poison and return tags must be unique");
+#undef KSTUFF_TAG_BIT
+#undef KSTUFF_TAG_IN_BAND
+
+enum { SHARED_FSELF_P3_CTX_SLOTS = 64 };
+
+enum { SHARED_FSELF_P3_TRACE_SLOTS = 128, SHARED_FSELF_P3_HDR_BACKUP = 0x6a0 };
+
+/* "auth sm sx" HELD, or shadow sleepers without a holder, for longer than this is reported as stuck. */
+#define KSTUFF_FSELF_P3_STUCK_MS 1000
+
+/* One authmgr call on an FSELF-relevant path, written by UELF and drained to klog by kstuff's relay. */
+struct kstuff_fself_p3_event
+{
+    /* rdtsc >> 16. */
+    uint32_t tsc;
+    uint8_t site;
+    uint8_t outcome;
+    uint16_t count;
+    uint32_t id;
+    uint32_t value;
+};
+
+/* A SAMU context created by a swapped FSELF verifyHeader; id is the SAMU context id stored at ctx+0x1c. */
+struct kstuff_fself_p3_ctx
+{
+    uint64_t ctx;
+    uint64_t id;
+};
+
+/* struct sx as sx_xlock/sx_xunlock use it: lock_object (name, flags, recursion count, witness), then the owner word. */
+struct kstuff_fself_p3_sx
+{
+    uint64_t name;
+    uint32_t flags;
+    uint32_t recurse;
+    uint64_t witness;
+    uint64_t word;
+};
+
+/* No-TF FSELF hooks on "auth sm sx"; addresses are published by kstuff, counters relayed to klog. */
+struct kstuff_fself_p3
+{
+    uint64_t mailbox_handle;
+    uint64_t guard;
+    /* Kernel VA of `shadow`: contenders of a HELD "auth sm sx" sleep on its sleepqueue. */
+    uint64_t shadow_va;
+    /* Owner value whose td_state (+0x400) is fake_state, i.e. never TDS_RUNNING, so sx_xlock sleeps instead of spinning. */
+    uint64_t fake_owner;
+    /* Published last; nonzero enables the hook. */
+    uint64_t lock;
+    /* DMEM offset of lock+0x18, cached on first use. */
+    uint64_t word_pa;
+    /* Thread UELF holds the lock for, 0 when FREE. */
+    uint64_t holder;
+    uint64_t acquired;
+    uint64_t spins;
+    uint64_t handovers;
+    uint64_t handover_ret;
+    uint64_t passthrough;
+    uint64_t returns;
+    uint64_t verify_swapped;
+    uint64_t loadable_emulated;
+    uint64_t segment_emulated;
+    uint64_t block_emulated;
+    uint64_t multi_emulated;
+    uint64_t finalized;
+    uint64_t live_ctx;
+    uint64_t last_failure;
+    uint64_t heals;
+    uint64_t rearms;
+    /* Contenders moved onto the shadow sx, parked contenders that took it (woken), and of those the ones sent back to retry their sx_xlock call. */
+    uint64_t sleeps;
+    uint64_t wakes;
+    uint64_t restarts;
+    /* Releases that woke shadow sleepers through the caller's own sx_xunlock call. */
+    uint64_t handoffs;
+    /* FSELF id matched at a different context pointer than verifyHeader's; load/decrypt requests SAMU ran; FSELF requests failed in place; copies started. */
+    uint64_t ctx_alias;
+    uint64_t native_loads;
+    uint64_t denied;
+    uint64_t copy_tries;
+    /* KSTUFF_FSELF_P3_NOXO: FSELF headers IsPS5Title would send down the XO route, and of those the PAIDs added to / already on the XO fallback list. */
+    uint64_t xo_eligible;
+    uint64_t xo_listed;
+    uint64_t xo_present;
+    /* Watchdog.  rdtsc and site of the current HELD acquisition (0 when FREE); TSC ticks per ms, calibrated by kstuff (0 disables it). */
+    uint64_t holder_tsc;
+    uint64_t holder_site;
+    uint64_t tsc_per_ms;
+    /* Calibration handshake: kstuff sets cal_req = 1 and enters UELF, whose first entry stamps cal_tsc and clears cal_req. */
+    uint64_t cal_req;
+    uint64_t cal_tsc;
+    /* Longest completed hold and its site. */
+    uint64_t max_hold_ticks;
+    uint64_t max_hold_site;
+    /* Holds a UELF entry saw HELD for longer than KSTUFF_FSELF_P3_STUCK_MS (each hold counts once); the last one's thread, site and age, kept growing while it lasts. */
+    uint64_t stuck_holds;
+    uint64_t stuck_td;
+    uint64_t stuck_site;
+    uint64_t stuck_age_ms;
+    uint64_t stuck_reported;
+    /* Last whole-second age a kstuff-k watchdog line went out for (1, 2, 4 ... s), per kind. */
+    uint64_t stuck_logged_s;
+    uint64_t strand_logged_s;
+    /* Shadow sleepers flagged while the real lock is not HELD (nobody will wake them): first-seen tsc, strands older than the limit, last words seen. */
+    uint64_t strand_since;
+    uint64_t strand_reported;
+    uint64_t strands;
+    uint64_t strand_shadow;
+    uint64_t strand_word;
+    /* td_locks++ faults of parked contenders that took the shadow with rbx no longer the shadow (Giant re-take). */
+    uint64_t woken_giant;
+    struct kstuff_fself_p3_sx shadow;
+    /* Zeroed (TDS_INACTIVE); fake_owner + 0x400 points at its 16-aligned part. */
+    uint32_t fake_state[8];
+    struct kstuff_fself_p3_ctx ctxs[SHARED_FSELF_P3_CTX_SLOTS];
+    /* FSELF header bytes under the mini-syscore swap; only one verifyHeader is in flight because UELF holds "auth sm sx" across it. */
+    uint8_t hdr_backup[SHARED_FSELF_P3_HDR_BACKUP];
+    /* Events written so far; slot = seq % SHARED_FSELF_P3_TRACE_SLOTS. */
+    uint64_t trace_seq;
+    struct kstuff_fself_p3_event trace[SHARED_FSELF_P3_TRACE_SLOTS];
+};
 
 enum {
     SHARED_FAKE_KEY_SLOTS = 63,
     SHARED_FPKG_PLAINTEXT_LATCH_SLOTS = 8,
     SHARED_FPKG_SCOPE_SLOTS = 8,
+#if KSTUFF_OBS
+    SHARED_SUD_SLOTS = 128,
+    SHARED_SUD_HASH_BUCKETS = 256,
+#else
     SHARED_SUD_SLOTS = 256,
     SHARED_SUD_HASH_BUCKETS = 512,
+#endif
     SHARED_LOG_WORD_CAP = 16,
     SHARED_LOG_MSG_CAP = 488,
     SHARED_IOCTL_COM_TRACK_CAP = 128,
 };
 
-#if KSTUFF_OBS
 enum { SHARED_AREA_SIZE = 32768 };
-#else
-enum { SHARED_AREA_SIZE = 24576 };
-#endif
+_Static_assert(SHARED_AREA_SIZE <= 32768 && (SHARED_AREA_SIZE & 4095) == 0,
+               "SHARED_AREA_SIZE must be page-aligned and fit in the comparison_table slack");
 
 struct kstuff_fpkg_plaintext_latch
 {
@@ -33,6 +460,13 @@ struct kstuff_fpkg_scope
 {
     uint64_t td;
     uint64_t state;
+    /* Stack slot holding a P2 tag for this thread, 0 when none is outstanding; the hooked calls are sequential per thread, so one slot covers all three. */
+    uint64_t p2_slot;
+    /* Locks this thread's current FPKG syscall armed (FPKG_P2_LOCK_*), so every disarm path drops each count at most once. */
+    uint64_t p2_armed;
+    /* Real return address behind KSTUFF_FPKG_P2_CLEAR_RET_TAG and the fake pair (XTS << 32 | CMAC) to release there. */
+    uint64_t p2_clear_return;
+    uint64_t p2_clear_pair;
 };
 
 /*
@@ -127,7 +561,12 @@ struct kstuff_metrics
     uint64_t syscall_get_fpkg_sdk_compiled_version_armed;
     uint64_t syscall_get_fpkg_sdk_compiled_version_trap;
     uint64_t syscall_get_fpkg_sdk_compiled_version_emulated;
-    uint64_t reserved_syscall_metrics[6];
+    uint64_t npdrm_ioctl_dispatched;
+    uint64_t npdrm_ioctl_emulated;
+    uint64_t npdrm_ioctl_not_debug;
+    uint64_t npdrm_ioctl_user_fault;
+    uint64_t npdrm_ioctl_decrypt_fail;
+    uint64_t reserved_syscall_metrics[1];
     uint64_t syscall_nmount_armed;
     uint64_t syscall_nmount_trap;
     uint64_t syscall_nmount_emulated;
@@ -422,11 +861,18 @@ struct kstuff_snapshot
     uint64_t fpkg_plaintext_key_pairs_outstanding;
 };
 
+struct kstuff_fake_key_gens
+{
+    uint32_t seq;
+    uint32_t slot[SHARED_FAKE_KEY_SLOTS];
+};
+
 struct shared_area_layout
 {
     uint64_t bitmask;
     uint64_t ready_mask;
-    char pad[16];
+    /* Reuses the former pad so layout offsets stay aligned. */
+    struct kstuff_fpkg_p2_clear_stats p2_clear;
     uint8_t key_data[SHARED_FAKE_KEY_SLOTS][32];
     /* A53 patch readiness is shared by every per-CPU uelf image. */
     uint64_t fpkg_a53_patch_ready;
@@ -466,6 +912,13 @@ struct shared_area_layout
     /* Open-addressed hash table mapping td -> (slot_idx + 1), 0 = empty.
      * Protected by sud_lock for writers and sud_lookup_seq for lock-free readers. */
     uint16_t sud_hash[SHARED_SUD_HASH_BUCKETS];
+    struct kstuff_gp_probe gp_probe;
+    struct kstuff_fself_p3 fself_p3;
+    struct kstuff_aslr_notf aslr_notf;
+    struct kstuff_fake_key_gens fake_key_gens;
+#if KSTUFF_KLOGK
+    struct kstuff_klogk klogk;
+#endif
 #if KSTUFF_OBS
     struct kstuff_metrics metrics;
     struct kstuff_word_log word_log;
@@ -497,9 +950,20 @@ _Static_assert(sizeof(struct kstuff_ioctl_com_entry) == 24, "unexpected ioctl co
 _Static_assert(sizeof(struct kstuff_ioctl_com_table) == 3088, "unexpected ioctl com table size");
 _Static_assert(sizeof(struct kstuff_msg_log) == 504, "unexpected message log size");
 _Static_assert(sizeof(struct kstuff_snapshot) == 6192, "unexpected snapshot size");
-#if KSTUFF_OBS
-_Static_assert(sizeof(struct shared_area_layout) == 29464, "unexpected shared_area size");
+_Static_assert(sizeof(struct kstuff_fake_key_gens) == 256, "unexpected fake_key_gens size");
+#define KSTUFF_SUD_SIZE (4 * sizeof(uint64_t) + SHARED_SUD_SLOTS * sizeof(struct kstuff_sud_slot) + SHARED_SUD_HASH_BUCKETS * sizeof(uint16_t))
+#define KSTUFF_GP_PROBE_SIZE (sizeof(struct kstuff_gp_probe) + SHARED_FPKG_SCOPE_SLOTS * 4 * sizeof(uint64_t))
+#define KSTUFF_FSELF_P3_SIZE sizeof(struct kstuff_fself_p3)
+#define KSTUFF_ASLR_NOTF_SIZE sizeof(struct kstuff_aslr_notf)
+#define KSTUFF_FAKE_KEY_GENS_SIZE sizeof(struct kstuff_fake_key_gens)
+#if KSTUFF_KLOGK
+#define KSTUFF_KLOGK_SIZE sizeof(struct kstuff_klogk)
 #else
-_Static_assert(sizeof(struct shared_area_layout) == 23296, "unexpected non-OBS shared_area size");
+#define KSTUFF_KLOGK_SIZE 0
+#endif
+#if KSTUFF_OBS
+_Static_assert(sizeof(struct shared_area_layout) == 14072 + KSTUFF_SUD_SIZE + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE + KSTUFF_KLOGK_SIZE, "unexpected shared_area size");
+#else
+_Static_assert(sizeof(struct shared_area_layout) == 7904 + KSTUFF_SUD_SIZE + KSTUFF_GP_PROBE_SIZE + KSTUFF_FSELF_P3_SIZE + KSTUFF_ASLR_NOTF_SIZE + KSTUFF_FAKE_KEY_GENS_SIZE + KSTUFF_KLOGK_SIZE, "unexpected non-OBS shared_area size");
 #endif
 _Static_assert(sizeof(struct shared_area_layout) <= SHARED_AREA_SIZE, "shared_area must fit in configured mapping");

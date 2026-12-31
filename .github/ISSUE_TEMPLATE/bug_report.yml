@@ -32,8 +32,8 @@ body:
     id: kstuff_version
     attributes:
       label: kstuff-ng Version / Build
-      description: Release tag (e.g. v1.05) or commit SHA, plus whether you used an official release or a custom build (list any changed Makefile options).
-      placeholder: "e.g. v1.05 (official release)"
+      description: Release tag (e.g. v1.06) or commit SHA, plus whether you used an official release or a custom build (list any changed Makefile options).
+      placeholder: "e.g. v1.06 kstuff.elf (official release)"
     validations:
       required: true
 
@@ -51,7 +51,7 @@ body:
     attributes:
       label: Other Loaded Payloads / Plugins and Load Order
       description: List every other payload/plugin loaded and the order/timing, or state "kstuff-ng only".
-      placeholder: "e.g. elfldr -> kstuff-ng 1.05 -> nanodns -> ftpsrv (or kstuff-ng only)"
+      placeholder: "e.g. elfldr -> kstuff-ng 1.06 -> nanodns -> ftpsrv (or kstuff-ng only)"
     validations:
       required: true
 
@@ -71,7 +71,7 @@ body:
     id: previous_version
     attributes:
       label: Previous Release Comparison
-      description: Did the same setup work on the previous release (e.g. v1.04)?
+      description: Did the same setup work on the previous release (e.g. v1.05)?
       options:
         - "Worked on previous release (regression)"
         - "Also fails on previous release"
@@ -96,8 +96,8 @@ body:
     id: logs
     attributes:
       label: Logs (klog)
-      description: Paste or attach relevant klog output (especially `kstuff-ng:`, `fpkg:`, and `fpkg-resume:` lines). If unavailable (e.g. instant KP), briefly state why.
-      render: text
+      description: Paste or drag-and-drop relevant klog output (especially `kstuff-ng:`, `fpkg:`, and `fpkg-resume:` lines). If unavailable (e.g. instant KP), briefly state why.
+      placeholder: "Paste klog output (wrap in ``` for readability) or drag-and-drop a .txt/.log file here."
     validations:
       required: false
 

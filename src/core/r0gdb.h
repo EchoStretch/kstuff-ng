@@ -46,12 +46,24 @@ int r0gdb_init(void* ds, int a, int b, uintptr_t c, uintptr_t d);
 //restore IDT entries and TSS IST stacks patched during instrumentation
 void r0gdb_cleanup(void);
 
+//restore the caller's pre-r0gdb CPU affinity mask so resident worker threads
+//do not stay pinned to the single setup CPU (e.g. CPU 9) while games run
+void r0gdb_restore_affinity(void);
+
 //rdmsr & wrmsr (after instrumentation is initialized)
 uint64_t r0gdb_rdmsr(uint32_t ecx);
 void r0gdb_wrmsr(uint32_t ecx, uint64_t value);
 
 //read CR3 (after instrumentation is initialized)
 uint64_t r0gdb_read_cr3(void);
+
+//14.xx: kernel calls go through int9 + a ret chain because a ring-0 #DB never comes back
+int r0gdb_rop_mode(void);
+
+#if KSTUFF_RIK_PROBE
+//bisect run_in_kernel on a new firmware, then restore gates
+int r0gdb_rik_probe(void);
+#endif
 
 /* utils */
 

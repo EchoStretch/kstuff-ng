@@ -28,6 +28,8 @@ struct fpkg_firmware_profile {
     uint64_t phase3_callback, phase4_callback, worker, mailbox;
     uint32_t worker_offset, pending_offset;
     uint16_t pfs_xts_offset, pfs_cmac_offset;
+    /* Absolute, like worker. Zero where it has not been checked in a kernel. */
+    uint64_t cleanup_resume;
 };
 static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
     {0x100U, 0x354c80U, 0x355419U, 0x355187U,
@@ -633,24 +635,81 @@ static const struct fpkg_firmware_profile fpkg_firmware_profiles[] = {
      UINT64_C(0xffffffff8046da58), UINT64_C(0xffffffff805889e0),
      UINT64_C(0xffffffff807b4610), 0x198U, 0x1a0U,
      0x474U, 0x478U},
+    /* 14.00: kernel text is unreadable there; phase3/4, worker and cleanup_resume
+     * come from matching its relocation table (kernel data) against 14.22. */
     {0x1400U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
      FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
      UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
      UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804655a0),
-     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80581280),
+     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80580e10),
      UINT64_C(0xffffffff807acf10), 0x198U, 0x1a0U,
-     0x474U, 0x478U},
+     0x474U, 0x478U, UINT64_C(0xffffffff80581280)},
     {0x1410U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
      0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
      FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
      FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
      UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
      UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff80469ba0),
-     UINT64_C(0xffffffff80469ba8), UINT64_C(0xffffffff80581280),
+     UINT64_C(0xffffffff80469ba8), UINT64_C(0xffffffff80580e10),
      UINT64_C(0xffffffff807acf10), 0x198U, 0x1a0U,
-     0x474U, 0x478U},
+     0x474U, 0x478U, UINT64_C(0xffffffff80581280)},
+    /* 14.20: phase3/4, worker, mailbox and cleanup_resume verified against
+     * 1420_kernel.elf. */
+    {0x1420U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
+     0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
+     FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
+     FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
+     UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
+     UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804654f0),
+     UINT64_C(0xffffffff804654f8), UINT64_C(0xffffffff80580e50),
+     UINT64_C(0xffffffff807ad0b0), 0x198U, 0x1a0U,
+     0x474U, 0x478U, UINT64_C(0xffffffff805812c0)},
+    /* 14.22: kernel profile derived from kernel_1422.elf; shares the
+     * 14.20/14.23 A53 MSGBUF placement and alias-L2 bootstrap. */
+    {0x1422U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
+     0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
+     FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
+     FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
+     UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
+     UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804655f0),
+     UINT64_C(0xffffffff804655f8), UINT64_C(0xffffffff80581230),
+     UINT64_C(0xffffffff807ad6a0), 0x198U, 0x1a0U,
+     0x474U, 0x478U, UINT64_C(0xffffffff805816a0)},
+    {0x1423U, 0x6a09b0U, 0x6a13a2U, 0x6a1086U,
+     0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
+     FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
+     FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
+     UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
+     UINT64_C(0xffffffff83bda778), UINT64_C(0xffffffff804655a0),
+     UINT64_C(0xffffffff804655a8), UINT64_C(0xffffffff80581230),
+     UINT64_C(0xffffffff807ad6a0), 0x198U, 0x1a0U,
+     0x474U, 0x478U, UINT64_C(0xffffffff805816a0)},
+    /* 14.40: kernel VAs re-derived from 1440_k.elf (kdata 0xffffffff80ef0000),
+     * cross-verified by two independent passes; shell_* from 14.40 SceShellCore
+     * (+0x90 vs 14.23); mailbox = sceSblServiceMailbox -0x742140. */
+    {0x1440U, 0x6a0a40U, 0x6a1432U, 0x6a1116U,
+     0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
+     FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
+     FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
+     UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
+     UINT64_C(0xffffffff83bda878), UINT64_C(0xffffffff80467290),
+     UINT64_C(0xffffffff80467298), UINT64_C(0xffffffff80581680),
+     UINT64_C(0xffffffff807adec0), 0x198U, 0x1a0U,
+     0x474U, 0x478U, UINT64_C(0xffffffff80581af0)},
+    /* 14.42: event_head and the phase3/phase4 callbacks read from the live event
+     * lists; shell_* checked in the 14.42 SceShellCore. worker and
+     * cleanup_resume match 14.40 and were checked in the 14.42 kernel. */
+    {0x1442U, 0x6a0a40U, 0x6a1432U, 0x6a1116U,
+     0x12bU, 0x15bU, FPKG_REG_R13, FPKG_REG_R14,
+     FPKG_REG_R15, FPKG_REG_RBX, 0xaU,
+     FPKG_VERIFY_SUCCESS_PACKED_STACK_150,
+     UINT64_C(0xffffffff80210000), UINT64_C(0xffffffff80ef0000),
+     UINT64_C(0xffffffff83bda878), UINT64_C(0xffffffff80467460),
+     UINT64_C(0xffffffff80467468), UINT64_C(0xffffffff80581680),
+     UINT64_C(0xffffffff807adec0), 0x198U, 0x1a0U,
+     0x474U, 0x478U, UINT64_C(0xffffffff80581af0)},
 };
 static const struct fpkg_firmware_profile* fpkg_firmware_profile_for(uint32_t firmware)
 {

@@ -5,6 +5,8 @@
 #include "npdrm.h"
 #include "structs.h"
 #include "traps.h"
+#include "fpkg.h"
+#include "syscall_fixes.h"
 
 static int copy_from_kernel_raw(void* dst, uint64_t src, uint64_t sz)
 {
@@ -90,6 +92,102 @@ __attribute__((noinline)) int virt2phys(uint64_t addr, uint64_t* phys,
     return 0;
 }
 
+/* Upper bound of the canonical lower (user) half. */
+enum { USER_VA_LIMIT = 0x0000800000000000ull };
+
+int virt2phys_user(uint64_t addr, int need_write, uint64_t* phys,
+                   uint64_t* phys_limit)
+{
+    if(addr >= USER_VA_LIMIT)
+        return 0;
+    uint64_t pml = cr3_phys;
+    for(int i = 39; i >= 12; i -= 9)
+    {
+        if(pml > ((1ull << 39) - (1ull << 12))) //dmem mapping size
+            return 0;
+        uint64_t next_pml = *(uint64_t*)(DMEM + pml + ((addr & (0x1ffull << i)) >> (i - 3)));
+        if(!(next_pml & 1))          //present
+            return 0;
+        if(!(next_pml & 4))          //user-accessible
+            return 0;
+        if(need_write && !(next_pml & 2)) //writable
+            return 0;
+        if((next_pml & 128) || i == 12)
+        {
+            uint64_t addr1 = next_pml & ((1ull << 52) - (1ull << i));
+            addr1 |= addr & ((1ull << i) - 1);
+            /* A present leaf can map physical memory outside our DMEM aperture. */
+            if(addr1 >= (1ull << 39))
+                return 0;
+            *phys = addr1;
+            *phys_limit = (addr1 | ((1ull << i) - 1)) + 1;
+            return 1;
+        }
+        pml = next_pml & ((1ull << 52) - (1ull << 12));
+    }
+    return 0;
+}
+
+int copy_from_user_va(void* dst, uint64_t uva, uint64_t sz)
+{
+    if(sz > USER_VA_LIMIT || uva > USER_VA_LIMIT - sz)
+        return EFAULT;
+    char* p_dst = dst;
+    while(sz)
+    {
+        uint64_t phys, phys_end;
+        if(!virt2phys_user(uva, 0, &phys, &phys_end))
+            return EFAULT;
+        uint64_t chk = phys_end - phys;
+        if(sz < chk)
+            chk = sz;
+        memcpy(p_dst, DMEM + phys, chk);
+        p_dst += chk;
+        uva += chk;
+        sz -= chk;
+    }
+    return 0;
+}
+
+int user_va_writable(uint64_t uva, uint64_t sz)
+{
+    if(!sz || sz > USER_VA_LIMIT || uva > USER_VA_LIMIT - sz)
+        return EFAULT;
+    while(sz)
+    {
+        uint64_t phys, phys_end;
+        if(!virt2phys_user(uva, 1, &phys, &phys_end))
+            return EFAULT;
+        uint64_t chk = phys_end - phys;
+        if(sz < chk)
+            chk = sz;
+        uva += chk;
+        sz -= chk;
+    }
+    return 0;
+}
+
+int copy_to_user_va(uint64_t uva, const void* src, uint64_t sz)
+{
+    if(sz > USER_VA_LIMIT || uva > USER_VA_LIMIT - sz)
+        return EFAULT;
+    const char* p_src = src;
+    while(sz)
+    {
+        uint64_t phys, phys_end;
+        if(!virt2phys_user(uva, 1, &phys, &phys_end))
+            return EFAULT;
+        uint64_t chk = phys_end - phys;
+        if(sz < chk)
+            chk = sz;
+        memcpy(DMEM + phys, p_src, chk);
+        p_src += chk;
+        uva += chk;
+        sz -= chk;
+    }
+    return 0;
+}
+
 int copy_from_kernel(void* dst, uint64_t src, uint64_t sz)
 {
     METRIC_TIME_START(start_cycles);
@@ -119,38 +217,6 @@ int copy_to_kernel(uint64_t dst, const void* src, uint64_t sz)
         return EFAULT;
     }
     METRIC_TIME(copy_to_cycles_total, copy_to_cycles_max, start_cycles);
-    return 0;
-}
-
-enum { USER_VA_LIMIT = 0x0000800000000000ull };
-
-static int virt2phys_user(uint64_t addr, int write, uint64_t* phys,
-                          uint64_t* phys_limit)
-{
-    /* Require Present (1) and User/Supervisor (4) at every page-table level,
-     * plus Read/Write (2) when writing, so DMEM access never bypasses PTE
-     * permissions on read-only, COW, or kernel pages. */
-    uint64_t req = write ? 7ull : 5ull;
-    uint64_t pml = cr3_phys;
-    for(int i = 39; i >= 12; i -= 9)
-    {
-        if(pml > ((1ull << 39) - (1ull << 12)))
-            return 0;
-        uint64_t next_pml = *(uint64_t*)(DMEM + pml + ((addr & (0x1ffull << i)) >> (i - 3)));
-        if((next_pml & req) != req)
-            return 0;
-        if((next_pml & 128) || i == 12)
-        {
-            uint64_t addr1 = next_pml & ((1ull << 52) - (1ull << i));
-            addr1 |= addr & ((1ull << i) - 1);
-            if(addr1 >= (1ull << 39))
-                return 0;
-            *phys = addr1;
-            *phys_limit = (addr1 | ((1ull << i) - 1)) + 1;
-            return 1;
-        }
-        pml = next_pml & ((1ull << 52) - (1ull << 12));
-    }
     return 0;
 }
 
@@ -698,6 +764,42 @@ enum run_gadget_result
     RUN_GADGET_RESULT_FULL,
 };
 
+extern char nop_ret[];
+
+/* #BP rip of a completed gadget, learned from a bare ret because 14.xx kernel text is execute-only. */
+static uint64_t gadget_int3_rip;
+
+/* Runs regs without TF on the KELF return stack (nop_ret, jmp_int3) and checks that the #BP came from it. */
+static int run_ret_gadget_once(uint64_t* regs, uint64_t* just_return,
+                               uint64_t frame[NREGS + 1])
+{
+    const uint64_t stack = trap_frame + gadget_ret_stack_offset;
+    regs[EFLAGS] = 2;
+    regs[RSP] = stack;
+    regs[SS] = 0;
+    if(copy_to_trap_frame_cached(regs, NREGS * sizeof(*regs)))
+        return EFAULT;
+    *just_return = yield();
+    if(copy_from_trap_frame_cached(frame, (NREGS + 1) * sizeof(*frame)))
+        return EFAULT;
+    /* The gadget's ret and nop_ret pop exactly two slots; any other trap or stack means the gadget faulted. */
+    if(frame[NREGS] != 3 || frame[CS] != 0x20
+    || frame[RSP] != stack + 2 * sizeof(uint64_t))
+        return EFAULT;
+    return 0;
+}
+
+static int learn_gadget_int3_rip(void)
+{
+    uint64_t regs[NREGS] = { [RIP] = (uint64_t)nop_ret, [CS] = 0x20 };
+    uint64_t frame[NREGS + 1];
+    uint64_t just_return;
+    if(run_ret_gadget_once(regs, &just_return, frame))
+        return EFAULT;
+    gadget_int3_rip = frame[RIP];
+    return 0;
+}
+
 static __attribute__((noinline)) int run_gadget_result_checked(
     uint64_t* regs, enum run_gadget_result result, uint64_t* rax)
 {
@@ -710,6 +812,33 @@ static __attribute__((noinline)) int run_gadget_result_checked(
     METRIC_TIME(run_gadget_cycles_total, run_gadget_cycles_max, start_cycles); \
     return _run_gadget_result; \
 } while(0)
+    if(uelf_is_no_tf())
+    {
+        if(!gadget_int3_rip && learn_gadget_int3_rip())
+            RETURN_RUN_GADGET(EFAULT);
+        uint64_t frame[NREGS + 1];
+        uint64_t just_return;
+        if(run_ret_gadget_once(regs, &just_return, frame)
+        || frame[RIP] != gadget_int3_rip)
+            RETURN_RUN_GADGET(EFAULT);
+        if(result == RUN_GADGET_RESULT_NONE)
+            RETURN_RUN_GADGET(0);
+
+        uint64_t jr_frame[5];
+        if(copy_from_just_return_cached(jr_frame, just_return, sizeof(jr_frame)))
+            RETURN_RUN_GADGET(EFAULT);
+        if(result == RUN_GADGET_RESULT_RAX)
+        {
+            *rax = jr_frame[4];
+            RETURN_RUN_GADGET(0);
+        }
+        memcpy(regs, frame, NREGS * sizeof(*regs));
+        regs[RDX] = jr_frame[2];
+        regs[RCX] = jr_frame[3];
+        regs[RAX] = jr_frame[4];
+        RETURN_RUN_GADGET(0);
+    }
+
     if(copy_to_trap_frame_cached(regs, NREGS*8))
         RETURN_RUN_GADGET(EFAULT);
     uint64_t just_return = yield();
@@ -771,9 +900,32 @@ extern char pop_all_iret[];
 extern char doreti_iret[];
 extern char syscall_after[];
 
+extern char savectx_cr0[];
+
+/* savectx entered at its CR0 read is ret-terminated; it stores CR0-CR4 and a fixed MSR set into the KELF gadget ctx. */
+static int savectx_read_checked(size_t offset, uint64_t* value)
+{
+    const uint64_t ctx = trap_frame + gadget_ctx_offset;
+    uint64_t regs[NREGS] = {
+        [RIP] = (uint64_t)savectx_cr0, 0x20, 2, 0, 0,
+        [RDI] = ctx,
+    };
+    if(run_gadget_no_result_checked(regs))
+        return EFAULT;
+    return copy_u64_from_kernel(value, ctx + offset);
+}
+
 int read_dbgregs_checked(uint64_t* dr)
 {
     METRIC_INC(dbg_read_calls);
+    if(uelf_is_no_tf())
+    {
+        /* No-TF mode never arms a DR, so report the reset state instead of reading through a single-step gadget. */
+        dr[0] = dr[1] = dr[2] = dr[3] = 0;
+        dr[4] = 0xffff0ff0;
+        dr[5] = 0x400;
+        return 0;
+    }
     uint64_t regs[NREGS] = { [RIP] = (uint64_t)dr2gpr_start, 0x20, 2, 0, 0, [R8] = 0xdeadbeefdeadbeef };
     if(run_gadget_checked(regs))
         return EFAULT;
@@ -802,6 +954,11 @@ int write_dbgregs_checked(const uint64_t* dr)
                    "cpu_switch scratch overlaps the iret frame");
 
     METRIC_INC(dbg_write_calls);
+    if(uelf_is_no_tf())
+    {
+        /* Restoring the disabled state is a no-op; arming a breakpoint would raise a #DB that never returns on 14.xx. */
+        return (dr[5] & 0xff) ? EFAULT : 0;
+    }
     METRIC_INC(dbg_write_chain_calls);
     METRIC_INC(dbg_write_elided_gadgets);
 
@@ -898,6 +1055,24 @@ int install_dbgregs_checked(const uint64_t* dr,
 int rdmsr(uint32_t which, uint64_t* ans)
 {
     METRIC_INC(msr_read_calls);
+    if(uelf_is_no_tf())
+    {
+        /* The identical 14.xx entry region has no ret-terminated generic RDMSR, so only savectx's MSR set is readable. */
+        size_t offset;
+        switch(which)
+        {
+        case 0xc0000100: offset = 0x40; break; /* FS_BASE */
+        case 0xc0000101: offset = 0x48; break; /* GS_BASE */
+        case 0xc0000102: offset = 0x50; break; /* KERNEL_GS_BASE */
+        case 0xc0000080: offset = 0x120; break; /* EFER */
+        case 0xc0000081: offset = 0x128; break; /* STAR */
+        case 0xc0000082: offset = 0x130; break; /* LSTAR */
+        case 0xc0000083: offset = 0x138; break; /* CSTAR */
+        case 0xc0000084: offset = 0x140; break; /* SFMASK */
+        default: return 0;
+        }
+        return !savectx_read_checked(offset, ans);
+    }
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)rdmsr_start, 0x20, 0x102, 0, 0,
         [RCX] = which,
@@ -913,6 +1088,8 @@ int rdmsr(uint32_t which, uint64_t* ans)
 int wrmsr(uint32_t which, uint64_t value)
 {
     METRIC_INC(msr_write_calls);
+    if(uelf_is_no_tf())
+        return 0;
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)wrmsr_ret, 0x20, 0x102, 0, 0,
         [RCX] = which,
@@ -942,6 +1119,8 @@ static int cr0_chain_available(void)
 static int read_cr0_checked(uint64_t* cr0)
 {
     METRIC_INC(cr0_read_calls);
+    if(uelf_is_no_tf())
+        return savectx_read_checked(0x58, cr0) ? EFAULT : 0;
     uint64_t regs[NREGS] = {
         [RIP] = (uint64_t)mov_rax_cr0, 0x20, 0x102, 0, 0,
     };
@@ -1141,6 +1320,17 @@ void start_syscall_with_dbgregs(uint64_t* regs, const uint64_t* dbgregs)
     }
 }
 
+int start_syscall_with_exit_hook(uint64_t* regs, uint64_t exit_flags)
+{
+    // Same frame as start_syscall_with_dbgregs minus the DR install: had_dbregs=1 keeps pcb_flags untouched and the reset DR7 restore is a no-op under no-TF.
+    const uint64_t stack_frame[12] = {
+        (uint64_t)doreti_iret,
+        MKTRAP(TRAP_UTILS, 1), 0, 0, 1, exit_flags,
+        0, 0, 0, 0, 0xffff0ff0, 0x400,
+    };
+    return push_stack_checked(regs, stack_frame, sizeof(stack_frame));
+}
+
 void handle_utils_trap(uint64_t* regs, uint32_t trapno)
 {
     if(trapno == 1)
@@ -1154,9 +1344,16 @@ void handle_utils_trap(uint64_t* regs, uint32_t trapno)
             return;
         if(restore_dbgregs_state_checked(tail+2, tail[0]))
             return;
+        if(uelf_is_no_tf()
+        && (tail[1] & (SYSCALL_EXIT_FPKG_P2_DISARM | SYSCALL_EXIT_FPKG_P2_RESERVE)))
+            fpkg_p2_syscall_exit(tail[1]);
+        if(uelf_is_no_tf() && (tail[1] & SYSCALL_EXIT_ASLR_DISARM))
+            aslr_notf_syscall_exit(tail[1]);
         regs[RSP] += FRAME_QWORDS * sizeof(uint64_t);
         regs[RIP] = tail[8];
         finish_npdrm_ioctl_state();
         observe_current_syscall_finish();
     }
+    else if(uelf_is_no_tf() && trapno == ASLR_NOTF_TRAP_VOP_RETURN)
+        aslr_notf_handle_vop_return(regs);
 }

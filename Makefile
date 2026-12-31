@@ -6,23 +6,53 @@ include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 .DELETE_ON_ERROR:
 
 CFLAGS += -Wall -Werror -Os -g0
+# clang 23 treats the volatile-zero string offset idiom as an error under -Werror.
+CFLAGS += -Wno-string-plus-int
 # Emit header/.inc dependencies so edits to included files rebuild their
 # consumers. Without this, editing e.g. src/fpkg/fpkg_profiles.inc silently
 # leaves a stale object linked into kstuff.elf.
 CFLAGS += -MMD -MP
-FPKG_FW_14_PLUS ?= 0
+# Unified build: embeds both TF (<=13.60) and no-TF (>=14.00) KELF blobs and selects
+# the trap, FPKG, FSELF, and userland paths at runtime based on firmware version.
 FPKG_RESUME_TIMEOUT_US ?= 60000000
+# A53 command-1 copy window for the 14.xx alias race. Keep upstream #108's
+# 0x171140 default; PS5 14.42 testing found 0x80000 breaks S3 wake while an
+# opt-in 0xC0000 survived repeated wake cycles. Lower only with S3 stress.
+KSTUFF_ALIAS_RACE_COPY_SIZE ?= 0x171140
 KSTUFF_OBS ?= 0
-CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US)
+KSTUFF_RIK_PROBE ?= 0
+KSTUFF_DIAG_SKIP_SHELLCORE ?= 0
+# Pause after each load marker so klog survives a panic; costs ~7 s per load
+KSTUFF_DIAG_SLOW ?= $(KSTUFF_RIK_PROBE)
+# Strictly opt-in: mirror klog_printf to stdout (visible on the elfldr TCP
+# connection at port 9021).  When off (the default), klog_printf is untouched.
+KSTUFF_DIAG_STDOUT ?= 0
+# Diagnostic P3 variant (14.xx): FSELF loadSelfSegment/decryptSelfBlock/decryptMultipleSelfBlocks fail in place (no copy, no SAMU)
+KSTUFF_FSELF_P3_DENY ?= 0
+# 14.xx UELF kernel msgbuf logger ("kstuff-k: ..."); inactive at runtime below 14.00
+KSTUFF_KLOGK ?= 1
+# 14.xx diagnostic file logger (/data/kstuff_p3.log); off by default to avoid unbounded SSD writes
+KSTUFF_P3_FILE_LOG ?= 0
+KSTUFF_FSELF_P3_NOXO ?= 1
+CPPFLAGS += -Iinclude -Isrc/core -Isrc/uelf -Isrc/ldr -Isrc/fpkg -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_RESUME_TIMEOUT_US=$(FPKG_RESUME_TIMEOUT_US) -DKSTUFF_RIK_PROBE=$(KSTUFF_RIK_PROBE) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) -DKSTUFF_P3_FILE_LOG=$(KSTUFF_P3_FILE_LOG) -DKSTUFF_DIAG_SKIP_SHELLCORE=$(KSTUFF_DIAG_SKIP_SHELLCORE)
+CPPFLAGS += -DKSTUFF_DIAG_SLOW=$(KSTUFF_DIAG_SLOW) -DKSTUFF_ALIAS_RACE_COPY_SIZE=$(KSTUFF_ALIAS_RACE_COPY_SIZE)
+ifneq ($(KSTUFF_DIAG_STDOUT),0)
+CPPFLAGS += -Dklog_printf=diag_klog_printf
+endif
 
 ifneq ($(KSTUFF_OBS),0)
 ifneq ($(KSTUFF_OBS),1)
 $(error KSTUFF_OBS must be 0 or 1)
 endif
 endif
-ifneq ($(FPKG_FW_14_PLUS),0)
-ifneq ($(FPKG_FW_14_PLUS),1)
-$(error FPKG_FW_14_PLUS must be 0 or 1)
+ifneq ($(KSTUFF_KLOGK),0)
+ifneq ($(KSTUFF_KLOGK),1)
+$(error KSTUFF_KLOGK must be 0 or 1)
+endif
+endif
+ifneq ($(KSTUFF_P3_FILE_LOG),0)
+ifneq ($(KSTUFF_P3_FILE_LOG),1)
+$(error KSTUFF_P3_FILE_LOG must be 0 or 1)
 endif
 endif
 
@@ -33,8 +63,8 @@ FORCE:
 
 $(BUILD_CONFIG): FORCE
 	@set -e; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	printf 'KSTUFF_OBS=%s\nFPKG_FW_14_PLUS=%s\nFPKG_RESUME_TIMEOUT_US=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
-		"$(KSTUFF_OBS)" "$(FPKG_FW_14_PLUS)" "$(FPKG_RESUME_TIMEOUT_US)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
+	printf 'PS5_PAYLOAD_SDK=%s\nKSTUFF_OBS=%s\nKSTUFF_KLOGK=%s\nKSTUFF_P3_FILE_LOG=%s\nKSTUFF_FSELF_P3_DENY=%s\nKSTUFF_FSELF_P3_NOXO=%s\nKSTUFF_RIK_PROBE=%s\nKSTUFF_DIAG_SKIP_SHELLCORE=%s\nKSTUFF_DIAG_SLOW=%s\nFPKG_RESUME_TIMEOUT_US=%s\nKSTUFF_ALIAS_RACE_COPY_SIZE=%s\nCFLAGS=%s\nCPPFLAGS=%s\nUELF_OPT=%s\nUELF_ARCH=%s\n' \
+		"$(PS5_PAYLOAD_SDK)" "$(KSTUFF_OBS)" "$(KSTUFF_KLOGK)" "$(KSTUFF_P3_FILE_LOG)" "$(KSTUFF_FSELF_P3_DENY)" "$(KSTUFF_FSELF_P3_NOXO)" "$(KSTUFF_RIK_PROBE)" "$(KSTUFF_DIAG_SKIP_SHELLCORE)" "$(KSTUFF_DIAG_SLOW)" "$(FPKG_RESUME_TIMEOUT_US)" "$(KSTUFF_ALIAS_RACE_COPY_SIZE)" "$(CFLAGS)" "$(CPPFLAGS)" "$(UELF_OPT)" "$(UELF_ARCH)" > "$$tmp"; \
 	if ! cmp -s "$$tmp" "$@"; then mv -f "$$tmp" "$@"; fi
  
 SRC := $(shell find src -name '*.c' -not -path 'src/uelf/*')
@@ -49,17 +79,20 @@ FPKG_MSGBUF_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_EMBED_OBJ := $(FPKG_BUILD)/fpkg_msgbuf_embed.o
 FPKG_WRITE_IMAGES := $(FPKG_BUILD)/fpkg_bootstrap_worker.bin
 FPKG_WRITE_OBJ := $(FPKG_BUILD)/fpkg_write_embed.o
+FPKG_ALIAS_IMAGES := $(FPKG_BUILD)/fpkg_alias_worker.bin
+FPKG_ALIAS_OBJ := $(FPKG_BUILD)/fpkg_alias_embed.o
 
 YASM   ?= yasm
 NASM   ?= nasm
 HOSTCC ?= gcc
+KELF_LD ?= $(HOSTCC)
 HOSTAR    ?= ar
 HOSTSTRIP ?= strip
 
 HOSTOBJCOPY ?= objcopy
 
 FPKG_A53_CC := $(PS5_PAYLOAD_SDK)/bin/prospero-clang
-FPKG_A53_LD := $(PS5_PAYLOAD_SDK)/bin/clang
+FPKG_A53_LD ?= $(PS5_PAYLOAD_SDK)/bin/clang -fuse-ld=lld -Wl,--image-base=0
 FPKG_A53_OBJCOPY := $(PS5_PAYLOAD_SDK)/bin/llvm-objcopy
 
 UELF_OPT   ?= -O3
@@ -72,8 +105,8 @@ LDLIBS := -lkernel \
 
 all: kstuff.elf
 
-kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) Makefile
-	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(LDLIBS) -Wl,-s
+kstuff.elf: $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) Makefile
+	$(CC) -o $@ $(OBJS) $(FREESTANDING) $(FPKG_EMBED_OBJ) $(FPKG_WRITE_OBJ) $(FPKG_ALIAS_OBJ) $(LDLIBS) -Wl,-s
 
 %.o: %.c $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
@@ -84,13 +117,19 @@ src/core/%.o: src/core/%.c $(BUILD_CONFIG)
 src/structs.inc: src/structs-ps5.inc
 	cp $< $@
 
-src/kelf.o: src/kelf.asm src/structs.inc
+src/kelf.o: src/kelf.asm src/structs.inc $(BUILD_CONFIG)
 	$(YASM) -f elf64 -g dwarf2 $< -o $@
 
 src/kelf: src/kelf.o
-	$(HOSTCC) -nostdlib -shared $< -o $@
+	$(KELF_LD) -nostdlib -shared $< -o $@
 
-src/blob_embed.o: src/blob_embed.c src/kelf src/uelf/uelf.bin $(BUILD_CONFIG)
+src/kelf_notf.o: src/kelf.asm src/kelf_notf.inc src/structs.inc $(BUILD_CONFIG)
+	$(YASM) -f elf64 -g dwarf2 -DKELF_NO_TF $< -o $@
+
+src/kelf_notf: src/kelf_notf.o
+	$(KELF_LD) -nostdlib -shared $< -o $@
+
+src/blob_embed.o: src/blob_embed.c src/kelf src/kelf_notf src/uelf/uelf.bin $(BUILD_CONFIG)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 src/r0run.o: src/r0run.asm
@@ -125,6 +164,15 @@ $(FPKG_BUILD)/fpkg_bootstrap_worker.bin: src/fpkg/fpkg_bootstrap_worker.S src/fp
 $(FPKG_WRITE_OBJ): src/fpkg/fpkg_write_embed.S $(FPKG_WRITE_IMAGES) $(BUILD_CONFIG) | $(FPKG_BUILD)
 	$(CC) $(CPPFLAGS) -DFPKG_BUILD_OUT=$(FPKG_BUILD) -c $< -o $@
 
+$(FPKG_ALIAS_OBJ): src/fpkg/fpkg_alias_embed.S $(FPKG_ALIAS_IMAGES) $(BUILD_CONFIG) | $(FPKG_BUILD)
+	$(CC) $(CPPFLAGS) -DFPKG_ALIAS_OUT=$(FPKG_BUILD) -c $< -o $@
+
+$(FPKG_BUILD)/fpkg_alias_worker.bin: src/fpkg/fpkg_alias_worker.S src/fpkg/fpkg_bootstrap_layout.h | $(FPKG_BUILD)
+	$(FPKG_A53_CC) --target=aarch64-none-elf -Isrc/fpkg -x assembler-with-cpp -c $< -o $(FPKG_BUILD)/fpkg_alias_worker.o
+	$(FPKG_A53_LD) --target=aarch64-none-elf -Wl,-e,fpkg_write_blob_start -Wl,-Ttext,0 -nostdlib -o $(FPKG_BUILD)/fpkg_alias_worker.elf $(FPKG_BUILD)/fpkg_alias_worker.o
+	$(FPKG_A53_OBJCOPY) -O binary --only-section=.text $(FPKG_BUILD)/fpkg_alias_worker.elf $@
+	@test $$(wc -c < $@) -eq 952
+
 # ---------------------------------------------------------------------------
 # Pinned crypto submodules
 # ---------------------------------------------------------------------------
@@ -148,7 +196,7 @@ modules:
 
 BEARSSL_LIB := $(BEARSSL)/build/libbearssl.a
 BEARSSL_CC  := $(HOSTCC) -nostdlib -nostdinc -isystem $(BSD_HDRS) -O3 -march=znver2 -g \
-                -ffreestanding -ffunction-sections -fdata-sections -fvisibility=hidden \
+                -ffreestanding -fno-stack-protector -ffunction-sections -fdata-sections -fvisibility=hidden \
                 -include "$(abspath $(MODULE)/overrides.h)"
 
 $(BEARSSL_LIB): $(MODULE)/overrides.h | modules
@@ -174,6 +222,11 @@ ISAL_LIB    := $(ISA_L)/bin/isa-l_crypto.a
 ISAL_CFLAGS := -O3 -fPIC -ffunction-sections -fdata-sections -fno-stack-protector \
                -U_FORTIFY_SOURCE -DNO_COMPAT_ISAL_CRYPTO_API_2_24 -DSAFE_PARAM \
                -I$(ISA_L)/include
+# macOS / Clang needs -fdeclspec for __declspec(align) in isa-l headers;
+# GCC rejects the flag, so only add it when the host compiler is Clang.
+ifeq ($(findstring clang,$(HOSTCC)),clang)
+ISAL_CFLAGS += -fdeclspec
+endif
 ISAL_ASFLAGS := -f elf64 -D SAFE_DATA -I$(ISA_L)/ -I$(ISA_L)/include/ \
                 -I$(ISA_L)/aes/ -I$(ISA_L)/sha256_mb/ -I$(ISA_L)/intel-ipsec-mb/lib/
 ISAL_OBJS := $(ISAL_OBJDIR)/isa_l_crypto_ps5_minimal.o \
@@ -225,9 +278,13 @@ src/uelf/uelf: $(wildcard src/uelf/*.c) $(wildcard src/uelf/*.h) \
 	  $(UELF_OPT) $(UELF_ARCH) -g -Iinclude -iquote $(MODULE) -isystem $(BSD_HDRS) -isystem $(ISA_L)/include \
 	  -nostdinc -nostdlib -mgeneral-regs-only -fno-stack-protector -fPIE -fPIC \
 	  -shared -fvisibility=hidden -ffreestanding src/uelf/crt.o \
-	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DFPKG_ENABLE_FW_14_PLUS=$(FPKG_FW_14_PLUS) $(wildcard src/uelf/*.c) \
+	  -DKSTUFF_OBS=$(KSTUFF_OBS) -DKSTUFF_FSELF_P3_DENY=$(KSTUFF_FSELF_P3_DENY) -DKSTUFF_FSELF_P3_NOXO=$(KSTUFF_FSELF_P3_NOXO) -DKSTUFF_KLOGK=$(KSTUFF_KLOGK) $(wildcard src/uelf/*.c) \
 	  $(BEARSSL_LIB) $(ISAL_LIB) \
 	  -o $@ -Wl,-z,max-page-size=4096
+	@# UELF has no TLS, so a stack-protector read of %fs:0x28 faults and hangs the console; some distro compilers enable it by default.
+	@if LC_ALL=C grep -q __stack_chk_fail $@; then \
+	  echo "error: $@ uses the stack protector; run make clean and rebuild" >&2; rm -f $@; exit 1; \
+	fi
 
 src/uelf/uelf.bin: src/uelf/uelf
 	$(HOSTOBJCOPY) --strip-all $< $@
@@ -238,7 +295,7 @@ src/core/end_shim.o: src/core/end_shim.S $(BUILD_CONFIG)
 clean:
 	rm -f $(OBJS) $(FREESTANDING) kstuff.elf
 	find src build -name '*.d' -delete 2>/dev/null || true
-	rm -f src/kelf src/kelf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/structs.inc
+	rm -f src/kelf src/kelf.o src/kelf_notf src/kelf_notf.o src/core/shellcore_hooks/fpkg_mount.bin src/core/shellcore_hooks/fpkg_resume.bin src/structs.inc
 	rm -f src/uelf/uelf src/uelf/uelf.bin src/uelf/crt.o
 	rm -f $(BUILD_CONFIG)
 	rm -rf $(FPKG_BUILD)

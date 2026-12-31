@@ -5,6 +5,7 @@ build/*
 *.d
 /.build-config
 /src/kelf
+/src/kelf_notf
 /src/structs.inc
 /src/uelf/uelf
 __pycache__/
