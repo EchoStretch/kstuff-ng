@@ -2300,7 +2300,7 @@ int a53_transport_msgbuf_read_window(uint32_t firmware, uint64_t address,
     };
     if (send_sdbgp_packet_ex(&packet, sizeof(packet), NULL, 0, 0, 0,
                              &buffer, NULL, 0, 0, 0, 0, 0,
-                             firmware >= 0x14000000U ? &polled : NULL) != 0 ||
+                             &polled) != 0 ||
         !buffer) {
         klog_printf("kstuff-ng: fpkg: [!] GET_MSGBUF safe-window read command failed\n");
         goto restore;
@@ -2710,7 +2710,7 @@ static int invoke_backtrace_on_core(
     const int sent = send_sdbgp_packet_ex(
         request, request_size, NULL, 0, core1, 0, &buffer,
         NULL, 0, write_backend && core1, 0, !write_backend, !core1,
-        (write_backend || !nonce || firmware < 0x14000000U) ? NULL : &polled);
+        (write_backend || !nonce) ? NULL : &polled);
     const int decoded = sent == 0 ?
         read_worker_deci_result(buffer, request_size, nonce, out) : -1;
     free(packet);
