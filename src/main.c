@@ -283,12 +283,18 @@ int sceKernelSetProcessName(const char *name);
 
 static void* license_repair_thread(void* arg)
 {
-    (void)arg;
+    int wait_for_install = (int)(intptr_t)arg;
     /* Run after the first FPKG install resolves so license file I/O does not overlap the A53 patch
        install (auth-id swap, A53 IPC). Generous bound: installs can take ~50 s, and we proceed anyway
        if the console never reaches a resolved install. A later slow repair can still overlap a wake
        reinstall, which is benign (the pre-gate build overlapped every install and ran for weeks). */
-    fpkg_manager_wait_initial_install(150000);
+    if(wait_for_install)
+        fpkg_manager_wait_initial_install(150000);
+    if(fpkg_manager_shutting_down())
+    {
+        klog_printf("kstuff-ng: license: shutdown in progress; skipping repair\n");
+        return 0;
+    }
     unsigned licenses = fpkg_license_repair();
     klog_printf("kstuff-ng: license: %u added\n", licenses);
     load_stamp("license repair");
@@ -369,7 +375,8 @@ int main(void)
     if(fpkg_supported)
     {
         pthread_t license_td;
-        int license_rc = pthread_create(&license_td, 0, license_repair_thread, 0);
+        int license_rc = pthread_create(&license_td, 0, license_repair_thread,
+                                        (void*)(intptr_t)(fpkg_monitor_rv >= 0));
         if(!license_rc)
             pthread_detach(license_td);
         else
@@ -379,10 +386,15 @@ int main(void)
             klog_printf("kstuff-ng: license repair thread failed (%d); skipping repair this load\n", license_rc);
     }
 
-    if(fpkg_monitor_rv)
+    if(fpkg_monitor_rv > 0)
     {
         klog_printf("kstuff-ng: running FPKG power monitor on main thread\n");
         fpkg_manager_run_power_monitor();
+    }
+    else if(fpkg_monitor_rv < 0)
+    {
+        klog_printf("kstuff-ng: FPKG power monitor failed to initialize (%d); keeping resident core alive\n",
+                    fpkg_monitor_rv);
     }
 
     /* The SDK unloads payload code when main returns. Both workers live here. */
