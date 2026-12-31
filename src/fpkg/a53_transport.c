@@ -183,6 +183,20 @@ void fpkg_critical_notifications_reset(void) {
     g_critical_notification_sent = 0;
 }
 
+static char g_last_alias_error[192] = "none";
+
+const char *a53_transport_last_alias_error(void) {
+    return g_last_alias_error[0] ? g_last_alias_error : "none";
+}
+
+static void __attribute__((format(printf, 1, 2)))
+set_alias_error(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    (void)vsnprintf(g_last_alias_error, sizeof(g_last_alias_error), fmt, args);
+    va_end(args);
+}
+
 int fpkg_has_critical_notification(void) {
     return g_critical_notification_sent;
 }
@@ -1581,6 +1595,7 @@ static int direct_lane_layout_supported(void) {
 /* The kernel's coredump task lives in the MP4 softc. With state bit 0x10 clear it sleeps 1 s before notifying us; with it set it returns at once. */
 enum {
     MP4_STATE_OFF = 0x4ec,
+    MP4_FLAGS_OFF = 0x4f4,
     MP4_TASK_PENDING_OFF = 0x6e8,
     MP4_TASK_CONTEXT_OFF = 0x6f8,
 };
@@ -2849,16 +2864,25 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
     uint64_t bad_idle_since_ms = 0;
     int bad_idle_active = 0;
     int bad_worker_idle = 0;
+    uint8_t last_hdr[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};
+    uint32_t last_magic = 0, last_psz = 0, last_marker = 0, last_counters = 0;
+    uint64_t last_nonce = 0;
+    uint32_t last_pending = 0xffffffffU;
     /* The clock ends the wait. The rounds, each longer than 1 ms, are only
      * counted in case it cannot be read. */
     for (uint32_t round = 0; round < A53_ALIAS_REPLY_LIMIT_MS; ++round) {
         uint8_t hdr[ALIAS_1423_EMPTY_REPLY_SIZE];
         uint32_t magic = 0, packet_size = 0, text_size = 0;
-        if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0)
+        if (kernel_copyout(reply, hdr, sizeof(hdr)) != 0) {
+            set_alias_error("reply copyout failed");
             return -1;
+        }
+        memcpy(last_hdr, hdr, sizeof(last_hdr));
         memcpy(&magic, hdr, sizeof(magic));
         memcpy(&packet_size, hdr + 8, sizeof(packet_size));
         memcpy(&text_size, hdr + 0x60, sizeof(text_size));
+        last_magic = magic;
+        last_psz = packet_size;
         const uint64_t now_ms = have_clock ? alias_1423_now_ms() : 0;
         const int clock_ok = have_clock && now_ms >= start_ms;
         if (magic == DECI5S_MAGIC) {
@@ -2866,13 +2890,17 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                 struct fpkg_bootstrap_deci_result deci;
                 struct fpkg_bootstrap_worker_result decoded;
                 memcpy(&deci, hdr + 0x58, sizeof(deci));
+                last_nonce = deci.nonce;
+                last_marker = deci.marker;
+                last_counters = deci.counters;
                 if (fpkg_bootstrap_decode_deci_result(
                         &deci, worker_nonce, &decoded) == 0)
                     return 0;
                 uint32_t pending = 0;
                 if (kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF,
                                     &pending) == 0 &&
-                    (pending & 0xffffU) == 0) {
+                    (last_pending = pending, (pending & 0xffffU) == 0)) {
+                    int bad_expired = 0;
                     if (clock_ok) {
                         if (!bad_idle_active) {
                             bad_idle_active = 1;
@@ -2880,9 +2908,16 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                         } else if (now_ms >= bad_idle_since_ms &&
                                    now_ms - bad_idle_since_ms >=
                                        INVALID_WORKER_IDLE_MS) {
-                            return -1;
+                            bad_expired = 1;
                         }
                     } else if (++bad_worker_idle >= INVALID_WORKER_IDLE_MS) {
+                        bad_expired = 1;
+                    }
+                    if (bad_expired) {
+                        set_alias_error(
+                            "worker bad reply m=0x%x psz=0x%x mk=0x%x c=0x%x p=0x%x n=%d",
+                            last_magic, last_psz, last_marker, last_counters,
+                            last_pending, last_nonce == worker_nonce);
                         return -1;
                     }
                 } else {
@@ -2899,9 +2934,28 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
             }
         }
         if (clock_ok && now_ms - start_ms >= A53_ALIAS_REPLY_LIMIT_MS)
-            return A53_ALIAS_NO_REPLY;
+            break;
         usleep(1000);
     }
+    (void)kread32_checked(g_mp4sc + MP4_TASK_PENDING_OFF, &last_pending);
+    if (worker_nonce) {
+        uint32_t st = 0, fl = 0, seq = 0, cmd = 0;
+        (void)kread32_checked(g_mp4sc + MP4_STATE_OFF, &st);
+        (void)kread32_checked(g_mp4sc + MP4_FLAGS_OFF, &fl);
+        (void)kread32_checked(g_mp4sc + 0x160, &seq);
+        (void)kread32_checked(g_mp4sc + 0x164, &cmd);
+        klog_printf("kstuff-ng: DIAG WORKERFAIL st=0x%x fl=0x%x p=0x%x seq=0x%x cmd=0x%x r0=%02x%02x%02x%02x r8=%02x%02x%02x%02x r60=%02x%02x%02x%02x\n",
+                    st, fl, last_pending, seq, cmd,
+                    last_hdr[0], last_hdr[1], last_hdr[2], last_hdr[3],
+                    last_hdr[8], last_hdr[9], last_hdr[10], last_hdr[11],
+                    last_hdr[0x60], last_hdr[0x61], last_hdr[0x62], last_hdr[0x63]);
+    }
+    const uint64_t now = alias_1423_now_ms();
+    const uint64_t elapsed_ms = (start_ms && now >= start_ms) ? (now - start_ms) : 0;
+    set_alias_error("%s timeout m=0x%x psz=0x%x p=0x%x ms=%lu",
+                    worker_nonce ? "worker" : (race_reply ? "race" : "read"),
+                    last_magic, last_psz, last_pending,
+                    (unsigned long)elapsed_ms);
     return A53_ALIAS_NO_REPLY;
 }
 
@@ -2920,16 +2974,21 @@ static int a53_transport_alias_send_1423(const void *request,
     uint64_t buffer = 0, iommu = 0, raw_size = 0, original_auth;
     uint32_t sequence = 0, command = 0;
     int fd = -1, kq = -1, result = -1;
+    set_alias_error("none");
     if (!g_initialized || !request ||
         request_size < sizeof(struct deci5s_cmd_hdr) ||
         request_size > 0x1000U ||
         (polled_text && worker_nonce) ||
-        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t)))
+        (spin_ms && spin_off > 0x200000U - sizeof(uint32_t))) {
+        set_alias_error("alias_send invalid args");
         return -1;
+    }
     a53_transport_shutdown();
     original_auth = swap_auth(SYSCORE_AUTH_ID);
-    if (open_transport_pair(&fd, &kq) != 0)
+    if (open_transport_pair(&fd, &kq) != 0) {
+        set_alias_error("open_transport_pair failed");
         goto out;
+    }
     const int layout_known = coredump_task_layout_known();
     const int want_polled = polled_text != 0 || worker_nonce != 0 || spin_ms != 0;
     if (want_polled && !layout_known) {
@@ -2943,13 +3002,17 @@ static int a53_transport_alias_send_1423(const void *request,
         kread64_checked(g_buffer_slot, &buffer) != 0 ||
         kread64_checked(g_iommu_slot, &iommu) != 0 ||
         kread64_checked(g_size_slot, &raw_size) != 0 ||
-        kread32_checked(g_mp4sc + 0x160, &sequence) != 0)
+        kread32_checked(g_mp4sc + 0x160, &sequence) != 0) {
+        set_alias_error("mailbox state/dma setup failed");
         goto out;
+    }
     if ((buffer >> 40) != 0xffffffULL || (buffer & 0xfffffULL) != 0 ||
         !iommu || (iommu & 0xfffULL) != 0 ||
         raw_size < 0x200000ULL || raw_size > UINT32_MAX ||
-        request_size > raw_size)
+        request_size > raw_size) {
+        set_alias_error("invalid dma buffer bounds");
         goto out;
+    }
     sequence++;
     command = (MP4_COREDUMP_CMD & 0xfffff000U) | (sequence & 0xffU);
     /* Clear the full 0x68-byte reply + worker result slot before triggering
@@ -2957,27 +3020,35 @@ static int a53_transport_alias_send_1423(const void *request,
     const uint8_t no_reply[ALIAS_1423_EMPTY_REPLY_SIZE] = {0};
     if (kernel_copyin(no_reply, buffer + ALIAS_1423_RESP_OFF,
                       sizeof(no_reply)) != 0 ||
-        kernel_copyin(request, buffer, request_size) != 0)
+        kernel_copyin(request, buffer, request_size) != 0) {
+        set_alias_error("dma request copyin failed");
         goto out;
+    }
     if (kwrite32(g_zcn_bar2 + 0xf7000, (uint32_t)(iommu >> 32)) != 0 ||
         kwrite32(g_zcn_bar2 + 0xf8000, (uint32_t)iommu) != 0 ||
         kwrite32(g_zcn_bar2 + 0xf9000, (uint32_t)raw_size) != 0 ||
         kwrite32(g_mp4sc + 0x160, sequence) != 0 ||
         kwrite32(g_mp4sc + 0x164, command) != 0 ||
-        kwrite32(g_zcn_bar2 + 0xf6000, command) != 0)
+        kwrite32(g_zcn_bar2 + 0xf6000, command) != 0) {
+        set_alias_error("mailbox trigger failed");
         goto out;
+    }
     if (polled_text || worker_nonce) {
         result = alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
                                        polled_text, worker_nonce, 0);
         if (result != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled %s reply missing\n",
-                        worker_nonce ? "worker" : "read");
+            if (strcmp(g_last_alias_error, "none") == 0)
+                set_alias_error("%s", worker_nonce ? "polled worker reply missing"
+                                                   : "polled read reply missing");
+            klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
+                        g_last_alias_error);
             goto out;
         }
         load_stamp(worker_nonce ? "a53 alias worker reply seen" :
                                   "a53 alias reply seen");
         if (wait_coredump_task_idle() != 0) {
-            klog_printf("kstuff-ng: fpkg: [!] coredump task did not go idle\n");
+            set_alias_error("coredump task did not go idle");
+            klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
             result = -1;
         }
         goto out;
@@ -3038,12 +3109,16 @@ static int a53_transport_alias_send_1423(const void *request,
             result = reply_complete ? 0 :
                 alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF, 1U, 0, 1);
             if (result != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled race reply missing\n");
+                if (strcmp(g_last_alias_error, "none") == 0)
+                    set_alias_error("polled race reply missing");
+                klog_printf("kstuff-ng: fpkg: [!] alias-1423 %s\n",
+                            g_last_alias_error);
                 goto out;
             }
             load_stamp("a53 alias race reply complete");
             if (wait_coredump_task_idle() != 0) {
-                klog_printf("kstuff-ng: fpkg: [!] raced coredump task did not go idle\n");
+                set_alias_error("raced coredump task did not go idle");
+                klog_printf("kstuff-ng: fpkg: [!] %s\n", g_last_alias_error);
                 result = -1;
             }
             goto out;
@@ -3054,14 +3129,20 @@ static int a53_transport_alias_send_1423(const void *request,
         }
         if (events == 1 && (event.flags & EV_ERROR) == 0)
             result = 0;
-        else if (events == 0)
+        else if (events == 0) {
+            set_alias_error("race kevent timeout");
             result = A53_ALIAS_NO_REPLY;
+        } else {
+            set_alias_error("race kevent failed");
+        }
     }
 out:
     if (fd >= 0) {
         uint32_t finish[2] = {8, 0};
-        if (ioctl(fd, IOCTL_FINISH, finish) < 0 && result == 0)
+        if (ioctl(fd, IOCTL_FINISH, finish) < 0 && result == 0) {
+            set_alias_error("ioctl FINISH failed");
             result = -1;
+        }
     }
     if (kq >= 0)
         close(kq);
@@ -3079,13 +3160,18 @@ int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
     uint64_t armed_last, obs_offset, obs_size, obs_last;
     uint8_t prefix[0x68];
     int result = -1;
+    set_alias_error("none");
     if (!g_initialized || !out || !size || landing <= address ||
-        landing - address < size || landing - address > 0x1b0000ULL)
+        landing - address < size || landing - address > 0x1b0000ULL) {
+        set_alias_error("alias_read invalid args");
         return -1;
+    }
     delta = landing - address;
     armed_last = delta;
-    if (alias_1423_mdsr_state(&state) != 0)
+    if (alias_1423_mdsr_state(&state) != 0) {
+        set_alias_error("alias_read mdsr state failed");
         return -1;
+    }
     scratch_offset = (A53_DMA_BASE_PA + 0x14000ULL) - state.ds_va;
     if (kernel_copyin(&scratch_offset, state.fields, 8) != 0 ||
         kernel_copyin(&ring_size, state.fields + 8, 8) != 0 ||
@@ -3095,8 +3181,10 @@ int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
         msgbuf_read_mdsr_fields(state.fields, &obs_offset, &obs_size,
                                 &obs_last, NULL) != 0 ||
         obs_offset != address - state.ds_va || obs_size != ring_size ||
-        obs_last != armed_last)
+        obs_last != armed_last) {
+        set_alias_error("alias_read mdsr arm failed");
         goto restore;
+    }
     {
         struct {
             struct deci5s_cmd_hdr header;
@@ -3109,18 +3197,30 @@ int a53_transport_alias_read_1423(uint64_t address, uint64_t landing,
         packet.command.common.self_size = sizeof(packet.command);
         packet.command.common.total_size = sizeof(packet.command);
         packet.command.common.type = SDBGP_GET_MSGBUF;
-        if (a53_transport_alias_send_1423(&packet, sizeof(packet), 0, 0, 0, 0,
-                                          (uint32_t)delta, 0) != 0 ||
-            a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, prefix,
-                                             sizeof(prefix)) != 0)
+        const int sent = a53_transport_alias_send_1423(
+            &packet, sizeof(packet), 0, 0, 0, 0, (uint32_t)delta, 0);
+        if (sent != 0) {
+            result = sent;
             goto restore;
+        }
+        if (a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, prefix,
+                                             sizeof(prefix)) != 0) {
+            set_alias_error("alias_read reply prefix copy failed");
+            goto restore;
+        }
         memcpy(&magic, prefix, sizeof(magic));
         memcpy(&text_size, prefix + 0x60, sizeof(text_size));
         if (magic != DECI5S_MAGIC || text_size < delta ||
-            text_size > delta + 0x2000U ||
-            a53_transport_alias_dma_read_1423(ALIAS_1423_PAYLOAD_OFF, out,
-                                             size) != 0)
+            text_size > delta + 0x2000U) {
+            set_alias_error("alias_read reply header m=0x%x t=0x%x",
+                            magic, text_size);
             goto restore;
+        }
+        if (a53_transport_alias_dma_read_1423(ALIAS_1423_PAYLOAD_OFF, out,
+                                              size) != 0) {
+            set_alias_error("alias_read payload copy failed");
+            goto restore;
+        }
     }
     result = 0;
 restore:
@@ -3150,12 +3250,17 @@ int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
     uint64_t scratch_offset, ring_size = 0x10000000ULL;
     uint64_t obs_offset, obs_size, obs_last;
     int result = -1;
+    set_alias_error("none");
     if (!g_initialized || target_va < 0x78004040ULL ||
         target_va - 0x78004040ULL > 0xffffffffULL ||
-        last < ALIAS_1423_RACE_COPY_MIN || last > ALIAS_1423_RACE_COPY_MAX)
+        last < ALIAS_1423_RACE_COPY_MIN || last > ALIAS_1423_RACE_COPY_MAX) {
+        set_alias_error("alias_race invalid args");
         return -1;
-    if (alias_1423_mdsr_state(&state) != 0)
+    }
+    if (alias_1423_mdsr_state(&state) != 0) {
+        set_alias_error("alias_race mdsr state failed");
         return -1;
+    }
     /* Command 1 gives the host time to spin on 0x4044 before the command-2
      * response builder reads that word. Callers start at 0x20000 (~230 ms)
      * and escalate up to KSTUFF_ALIAS_RACE_COPY_SIZE (default 0x171140) on retry. */
@@ -3167,8 +3272,10 @@ int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
         kernel_copyin(&offset, state.fields, 8) != 0 ||
         msgbuf_read_mdsr_fields(state.fields, &obs_offset, &obs_size,
                                 &obs_last, NULL) != 0 ||
-        obs_offset != offset || obs_size != ring_size || obs_last != last)
+        obs_offset != offset || obs_size != ring_size || obs_last != last) {
+        set_alias_error("alias_race mdsr arm failed");
         goto restore;
+    }
     memset(request, 0, sizeof(request));
     initialize_outer(header, sizeof(request), 2);
     header->header.packet_size = ALIAS_1423_RESP_OFF;
@@ -3207,12 +3314,17 @@ int a53_transport_alias_invoke_worker_1423(
            RESULT_OFF = 0x58U };
     uint8_t *request = NULL;
     int result = -1;
+    set_alias_error("none");
     if (!g_initialized || !records || count != FPKG_BOOTSTRAP_COUNT ||
-        !snapshot || snapshot_size != 0x290U || !out)
+        !snapshot || snapshot_size != 0x290U || !out) {
+        set_alias_error("worker invoke invalid args");
         return -1;
+    }
     request = calloc(1, REQ_SIZE);
-    if (!request)
+    if (!request) {
+        set_alias_error("worker request alloc failed");
         return -1;
+    }
     struct deci5s_cmd_hdr *hdr = (struct deci5s_cmd_hdr *)request;
     initialize_outer(hdr, REQ_SIZE, 1);
     hdr->header.packet_size = ALIAS_1423_RESP_OFF;
@@ -3237,16 +3349,22 @@ int a53_transport_alias_invoke_worker_1423(
         struct fpkg_bootstrap_deci_result deci;
         uint32_t response_magic = 0;
         if (a53_transport_alias_dma_read_1423(ALIAS_1423_RESP_OFF, response,
-                                             sizeof(response)) != 0)
+                                             sizeof(response)) != 0) {
+            set_alias_error("worker response dma read failed");
             goto out;
+        }
         memcpy(&response_magic, response, sizeof(response_magic));
         if (response_magic != DECI5S_MAGIC) {
+            set_alias_error("worker response magic 0x%x", response_magic);
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 worker response magic 0x%x\n",
                         response_magic);
             goto out;
         }
         memcpy(&deci, response + RESULT_OFF, sizeof(deci));
         result = fpkg_bootstrap_decode_deci_result(&deci, nonce, out);
+        if (result != 0)
+            set_alias_error("worker decode failed m=0x%x c=0x%x",
+                            deci.marker, deci.counters);
     }
 out:
     free(request);
