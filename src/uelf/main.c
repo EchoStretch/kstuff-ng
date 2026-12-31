@@ -429,22 +429,29 @@ static int try_handle_gp_probe(uint64_t* regs)
 {
     if(try_handle_fself_p3_gp(regs))
         return 1;
-    /* Last (highest-index) match wins. Do not switch to first-match without re-checking the cleanup
-       foreign-fault path: a fault that leaves the poison in two registers relies on this order so the
-       healing CAS cannot strand a poison|waiters value it could never clear. */
-    int reg = -1;
+    /* Track each poison class separately so a stale sx poison in a higher-indexed register cannot
+       shadow an active cleanup or ppfs_gc fault. Within each class, the highest-index match still
+       wins. */
+    int cleanup_reg = -1, gc_reg = -1, idx_reg = -1, sbl_reg = -1;
     for(int i = 0; i <= R15; i++)
-        if(regs[i] == KSTUFF_GP_PROBE_POISON
-        || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
-        || kstuff_is_cleanup_mtx_poison(regs[i])
-        || regs[i] == KSTUFF_GC_LOCK_POISON)
-            reg = i;
-    if(reg >= 0 && kstuff_is_cleanup_mtx_poison(regs[reg]))
-        return fpkg_p2_handle_cleanup_gp(regs, reg);
-    if(reg >= 0 && regs[reg] == KSTUFF_GC_LOCK_POISON)
-        return fpkg_p2_handle_gc_gp(regs, reg);
-    if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
-        return fpkg_p2_handle_idx_lock_gp(regs, reg);
+    {
+        const uint64_t v = regs[i];
+        if(kstuff_is_cleanup_mtx_poison(v))
+            cleanup_reg = i;
+        else if(v == KSTUFF_GC_LOCK_POISON)
+            gc_reg = i;
+        else if(v == KSTUFF_IDX_LOCK_POISON || v == KSTUFF_IDX_LOCK_HELD)
+            idx_reg = i;
+        else if(v == KSTUFF_GP_PROBE_POISON)
+            sbl_reg = i;
+    }
+    if(cleanup_reg >= 0)
+        return fpkg_p2_handle_cleanup_gp(regs, cleanup_reg);
+    if(gc_reg >= 0)
+        return fpkg_p2_handle_gc_gp(regs, gc_reg);
+    if(idx_reg >= 0)
+        return fpkg_p2_handle_idx_lock_gp(regs, idx_reg);
+    const int reg = sbl_reg;
     if(reg < 0 || !shared_area.gp_probe.lock)
         return 0;
     uint64_t phys, limit;
