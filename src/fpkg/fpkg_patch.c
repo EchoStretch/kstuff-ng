@@ -1475,7 +1475,7 @@ int fpkg_patch_run_target(const struct fpkg_patch_transport *transport,
         .profile = profile,
         .key_hook = fpkg_has_key_hook(firmware, target),
     };
-    if (ctx.key_hook && !transport->run_bootstrap) {
+    if (ctx.key_hook && transport->install_bootstrap && !transport->run_bootstrap) {
         if (transport->log)
             transport->log(transport->context,
                            "[!] encrypted FPKG support needs run_bootstrap");

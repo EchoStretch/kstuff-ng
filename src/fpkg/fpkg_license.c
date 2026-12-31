@@ -221,14 +221,27 @@ static int write_file(const char* path, const struct buffer* content)
     {
         ssize_t put = write(fd, content->data + done, content->size - done);
         if(put <= 0)
+        {
+            if(put == 0)
+                errno = EIO;
             break;
+        }
         done += (size_t)put;
     }
     int failed = done != content->size || fchmod(fd, 0770) || fsync(fd);
-    failed |= close(fd);
+    int saved_errno = failed ? errno : 0;
+    if(close(fd) != 0)
+    {
+        if(!failed)
+            saved_errno = errno;
+        failed = 1;
+    }
     if(failed || rename(tmp, path))
     {
+        if(!failed)
+            saved_errno = errno;
         unlink(tmp);
+        errno = saved_errno;
         return -1;
     }
     /* The store must be durable before the index names it: a real dir-sync error fails the write so
@@ -238,11 +251,24 @@ static int write_file(const char* path, const struct buffer* content)
     if(fd < 0)
         return -1;
     int dir_failed = 0;
+    int dir_errno = 0;
     if(fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP && errno != EOPNOTSUPP)
+    {
         dir_failed = 1;
+        dir_errno = errno;
+    }
     if(close(fd) != 0)
+    {
+        if(!dir_failed)
+            dir_errno = errno;
         dir_failed = 1;
-    return dir_failed ? -1 : 0;
+    }
+    if(dir_failed)
+    {
+        errno = dir_errno;
+        return -1;
+    }
+    return 0;
 }
 
 static void header_init(struct buffer* file, size_t size, const char* magic,
@@ -383,7 +409,8 @@ static unsigned repair_tree(const char* dir, const char* file, unsigned depth)
     {
         if(entry->d_name[0] == '.')
             continue;
-        if(snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name) < (int)sizeof(path))
+        const int n = snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
+        if(n >= 0 && n < (int)sizeof(path))
             added += repair_tree(path, file, depth - 1);
     }
     closedir(handle);

@@ -241,7 +241,7 @@ $(BEARSSL_LIB): $(MODULE)/overrides.h $(BEARSSL_CC_STAMP) | modules
 	    fi; \
 	  done' sh {} +
 	@echo "  bearssl: $$(find "$(BEARSSL)/build/obj" -name '*.o' | wc -l) objects total"
-	@find "$(BEARSSL)/build/obj" -type f -name '*.o' -exec $(HOSTAR) crs "$@" {} +
+	@find "$(BEARSSL)/build/obj" -type f -name '*.o' -exec $(AR) crs "$@" {} +
 
 ISAL_OBJDIR := $(ISA_L)/bin/ps5-zen2-minimal
 ISAL_LIB    := $(ISA_L)/bin/isa-l_crypto.a
