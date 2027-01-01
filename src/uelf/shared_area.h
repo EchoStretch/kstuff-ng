@@ -434,21 +434,16 @@ enum {
     SHARED_FAKE_KEY_SLOTS = 63,
     SHARED_FPKG_PLAINTEXT_LATCH_SLOTS = 8,
     SHARED_FPKG_SCOPE_SLOTS = 8,
-#if KSTUFF_OBS
-    SHARED_SUD_SLOTS = 128,
-    SHARED_SUD_HASH_BUCKETS = 256,
-#else
     SHARED_SUD_SLOTS = 256,
     SHARED_SUD_HASH_BUCKETS = 512,
-#endif
     SHARED_LOG_WORD_CAP = 16,
     SHARED_LOG_MSG_CAP = 488,
     SHARED_IOCTL_COM_TRACK_CAP = 128,
 };
 
-enum { SHARED_AREA_SIZE = 32768 };
-_Static_assert(SHARED_AREA_SIZE <= 32768 && (SHARED_AREA_SIZE & 4095) == 0,
-               "SHARED_AREA_SIZE must be page-aligned and fit in the comparison_table slack");
+enum { SHARED_AREA_SIZE = 49152 };
+_Static_assert(SHARED_AREA_SIZE <= 65536 && (SHARED_AREA_SIZE & 4095) == 0,
+               "SHARED_AREA_SIZE must be page-aligned and fit in the 64 KiB UELF shared-area window");
 
 struct kstuff_fpkg_plaintext_latch
 {

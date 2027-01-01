@@ -27,6 +27,10 @@
  *   ENOMEM     - all 256 SUD thread slots are currently occupied by live threads
  *   EFAULT     - kernel or user memory read/write failure
  *
+ * Note: the `selector` page (when non-NULL) must already be resident/faulted-in
+ * in userland, as SUD reads it via a direct PTE lookup without a `copyin`
+ * fallback (unlike the user stack frame, which falls back to kernel `copyout`).
+ *
  * Note: KSTUFF_SUD_MODE_OFF disables dispatch for the calling thread; the
  * process remains on the SUD sysentvec with the dynlib syscall flag set until
  * process exit.

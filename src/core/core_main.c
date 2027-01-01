@@ -1838,13 +1838,12 @@ if (fwver < 0x1400) {
     copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
     LOAD_LOG("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); diag_settle(120000);
     munmap(comparison_table_data, 65536);
-    _Static_assert(SHARED_AREA_SIZE <= 32768,
-                   "shared_area_kernel must fit in comparison_table alignment slack");
-    uint64_t shared_area_kernel;
-    if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
-        shared_area_kernel = comparison_table - SHARED_AREA_SIZE;
-    else
-        shared_area_kernel = comparison_table + 65536;
+    _Static_assert(UELF_SHARED_AREA_OFFSET + SHARED_AREA_SIZE <= 0x200000,
+                   "shared_area must fit within the 2 MiB UELF PML1 window");
+    uint64_t shared_area_raw = (uint64_t)kmalloc(SHARED_AREA_SIZE + 4096);
+    if(!shared_area_raw)
+        die();
+    uint64_t shared_area_kernel = (shared_area_raw + 4095) & ~4095ull;
     kmemzero((void*)shared_area_kernel, SHARED_AREA_SIZE);
     kstuff_shared_area_kernel = shared_area_kernel;
     const size_t shadow_size = KSTUFF_FPKG_RESUME_MAX_CONTEXTS

@@ -600,20 +600,30 @@ int try_dispatch_syscall_user(uint64_t* regs)
         return 0;
 
     /* Never intercept SYS_sigreturn (417 / 0x1a1) from the kernel-mapped
-     * userland sigcode trampoline (top of user VA, outside libkernel).
-     * On FW <= 13.60 sigcode sits below 0x800000000; on FW >= 14.00
-     * (14.23/14.40/14.42) the shared page / sigcode starts at 0x800000000
-     * (e.g. sigreturn syscall RIP = 0x800000013, just below libkernel). */
+     * userland sigcode page:
+     * - On FW >= 14.00, sigcode sits at static sv_shared_page_base
+     *   (PS5 sysentvec + 0xe0, 0x800000000, 16 KiB page).
+     * - On FW <= 13.60, per-process ASLR shifts the shared/sigcode page below
+     *   0x800000000 (e.g. 0x7eeffc013) within [0x7e0000000, 0x800000000), with
+     *   the sigreturn trampoline at the start of the page (< 0x100). */
     uint64_t tf_rax = 0;
     if(!copy_u64_from_kernel(&tf_rax, frame + iret_rax)
-    && (uint32_t)tf_rax == 417
-    && tf_rip >= 0x7e0000000ull && tf_rip < 0x800010000ull)
-        return 0;
+    && (uint32_t)tf_rax == 417)
+    {
+        uint64_t sp_base = 0;
+        if(!copy_u64_from_kernel(&sp_base, current_sv + 0xe0)
+        && sp_base && tf_rip >= sp_base && tf_rip < sp_base + 0x4000ull)
+            return 0;
+        if(FWVER < 0x1400
+        && tf_rip >= 0x7e0000000ull && tf_rip < 0x800000000ull
+        && (tf_rip & 0xfffu) < 0x100u)
+            return 0;
+    }
 
     if(slot.selector)
     {
         uint8_t sel = 0;
-        if(copy_from_user_checked(&sel, slot.selector, sizeof(sel)))
+        if(copy_from_user_va(&sel, slot.selector, sizeof(sel)))
             return sud_reject_syscall(regs);
         if(sel == 0)
             return 0;
@@ -655,11 +665,14 @@ int try_dispatch_syscall_user(uint64_t* regs)
 
     uint64_t entry_rflags = user_frame.ctx.rflags & ~SUD_RFLAGS_CLEAR_MASK;
 
-    /* Fast path: write directly when every destination PTE has P | R/W | U/S.
+    /* Fast path: write directly when every destination PTE has P | R/W | U/S
+     * (validate all pages before writing so a failing second page cannot leave
+     * a partial write behind).
      * Slow path: route through kernel copyout() so untouched demand-paged stack
      * pages and COW mappings fault in properly while read-only/unmapped pages
      * still fail with EFAULT. */
-    if(copy_to_user_checked(entry_rsp, &user_frame, sizeof(user_frame)))
+    if(user_va_writable(entry_rsp, sizeof(user_frame))
+    || copy_to_user_va(entry_rsp, &user_frame, sizeof(user_frame)))
     {
         struct sud_copyout_frame {
             uint64_t ret_doreti;

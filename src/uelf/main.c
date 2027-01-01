@@ -190,6 +190,7 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
             regs[RIP] = (uint64_t)syscall_after;
             RETURN_HANDLE_SYSCALL();
         }
+        RETURN_HANDLE_SYSCALL();
     }
     else if(allow_kekcall && try_dispatch_syscall_user(regs))
         RETURN_HANDLE_SYSCALL();
