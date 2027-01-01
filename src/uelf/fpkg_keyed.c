@@ -251,6 +251,8 @@ int fpkg_keyed_set_ready(int keyed)
     __atomic_store_n(&shared_area.fpkg_keyed.ready, 0, __ATOMIC_RELEASE);
     if(!keyed || !__atomic_load_n(&shared_area.fpkg_keyed.kdata, __ATOMIC_ACQUIRE))
         return in_use ? EBUSY : 0;
+    if(__atomic_load_n(&shared_area.fpkg_keyed.refused, __ATOMIC_ACQUIRE))
+        return in_use ? EFAULT : 0;
     // Looked at before any package is claimed: without these locks, a mount that fails late never returns.
     if(!in_use && !fpkg_p2_check_gc_locks())
     {
@@ -379,9 +381,13 @@ void fpkg_keyed_quiesce(uint64_t ctx, uint32_t xts_index, uint64_t td)
 
 void fpkg_keyed_finish_syscall(uint64_t td)
 {
-    struct kstuff_fpkg_keyed_slot* slot = fpkg_keyed_find(td, FPKG_KEYED_QUIESCED);
-    if(slot)
-        retire(slot, FPKG_KEYED_QUIESCED);
+    for(size_t i = 0; i < FPKG_KEYTAB_ENTRIES; i++)
+    {
+        struct kstuff_fpkg_keyed_slot* slot = &shared_area.fpkg_keyed.slots[i];
+        if(slot_state(slot) == FPKG_KEYED_QUIESCED
+        && __atomic_load_n(&slot->td, __ATOMIC_ACQUIRE) == td)
+            retire(slot, FPKG_KEYED_QUIESCED);
+    }
 }
 
 void fpkg_keyed_reset_transient(void)

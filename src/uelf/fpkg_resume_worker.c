@@ -27,13 +27,15 @@ static int resume_allowed(void)
     return __atomic_load_n(&shared_area.fpkg_a53_patch_ready, __ATOMIC_ACQUIRE) != 0;
 }
 
-/* Whether the ctx holds the index that belongs to its own synthetic handle. */
-static int resume_index_matches(uint64_t context, uint32_t xts, uint32_t xts_index)
+/* Whether the ctx holds the indices that belong to its own synthetic handles. */
+static int resume_index_matches(uint64_t context, uint32_t xts,
+                                uint32_t xts_index, uint32_t cmac_index)
 {
     if(kstuff_fpkg_keyed_entry(xts) < 0)
-        return xts_index != UINT32_MAX;
+        return xts_index != UINT32_MAX && cmac_index != UINT32_MAX;
     const struct kstuff_fpkg_keyed_slot* slot = fpkg_keyed_of_ctx(context, xts_index);
-    return slot && fpkg_keyed_handle(slot) == xts;
+    return slot && fpkg_keyed_handle(slot) == xts
+        && cmac_index == FPKG_KEYTAB_CMAC_ID;
 }
 
 /* The UELF runs at CPL3. Arrange for the intercepted getppid syscall to
@@ -87,7 +89,7 @@ int try_schedule_fpkg_resume_worker(uint64_t *regs, const uint64_t *args,
        !copy_from_kernel(&worker_suspend, worker + 0xe5,
                          sizeof(worker_suspend)) &&
        kstuff_fpkg_xts_handle_is_synthetic(xts) && cmac == KSTUFF_FPKG_CMAC_HANDLE &&
-       resume_index_matches(context, xts, xts_index) && cmac_index != UINT32_MAX &&
+       resume_index_matches(context, xts, xts_index, cmac_index) &&
        pending == 1 && (worker_type & 0x20) && (worker_suspend & 1))
     {
         error = copy_u64_to_kernel(regs[RDI] + td_retval, 0);
