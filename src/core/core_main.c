@@ -434,17 +434,100 @@ int phys_copyin(uint64_t vaddr, const void* src, uint64_t sz, uint64_t dmap, uin
     return 0;
 }
 
-static int phys_copyout(void* dst, uint64_t vaddr, uint64_t sz,
-                        uint64_t dmap, uint64_t pml)
+struct phys_walk_cache {
+    uint64_t dmap;
+    uint64_t pml;
+    uint64_t va_2m_base;
+    uint64_t huge_phys_base;
+    int is_huge;
+    int valid;
+    uint64_t pml1[512];
+};
+
+/*
+ * Fast virt2phys() reusing the 2 MiB PML1 table (or 2M/1G hugepage leaf)
+ * across sequential reads of a single address space.
+ */
+static uint64_t virt2phys_cached(uintptr_t addr, uint64_t* phys_limit,
+                                 uint64_t dmap, uint64_t pml,
+                                 struct phys_walk_cache* cache)
+{
+    if(!cache)
+        return virt2phys(addr, phys_limit, dmap, pml);
+
+    if(!dmap) dmap = get_dmap_base();
+    if(!pml) pml = r0gdb_read_cr3();
+
+    uint64_t va_2m = (uint64_t)addr & ~0x1fffffull;
+    if(!cache->valid || cache->dmap != dmap || cache->pml != pml
+    || cache->va_2m_base != va_2m)
+    {
+        cache->valid = 0;
+        uint64_t cur = pml;
+        for(int i = 39; i >= 21; i -= 9)
+        {
+            uint64_t entry = 0;
+            if(copyout(&entry, dmap + cur + (((uint64_t)addr & (0x1ffull << i)) >> (i - 3)), 8) != 8)
+                return UINT64_MAX;
+            if(!(entry & 1))
+                return UINT64_MAX;
+            if(entry & 128)
+            {
+                uint64_t phys = (entry & ((1ull << 52) - (1ull << i)))
+                              | ((uint64_t)addr & ((1ull << i) - 1));
+                cache->dmap = dmap;
+                cache->pml = pml;
+                cache->va_2m_base = va_2m;
+                cache->huge_phys_base = phys & ~0x1fffffull;
+                cache->is_huge = 1;
+                cache->valid = 1;
+                break;
+            }
+            cur = entry & ((1ull << 52) - (1ull << 12));
+        }
+        if(!cache->valid)
+        {
+            if(copyout(cache->pml1, dmap + cur, sizeof(cache->pml1)) != (ssize_t)sizeof(cache->pml1))
+                return UINT64_MAX;
+            cache->dmap = dmap;
+            cache->pml = pml;
+            cache->va_2m_base = va_2m;
+            cache->is_huge = 0;
+            cache->valid = 1;
+        }
+    }
+
+    if(cache->is_huge)
+    {
+        uint64_t phys = cache->huge_phys_base | ((uint64_t)addr & 0x1fffffull);
+        if(phys_limit)
+            *phys_limit = (phys | 0x1fffffull) + 1;
+        return phys;
+    }
+
+    uint64_t pte = cache->pml1[((uint64_t)addr >> 12) & 0x1ffull];
+    if(!(pte & 1))
+        return UINT64_MAX;
+    uint64_t phys = (pte & ((1ull << 52) - (1ull << 12))) | ((uint64_t)addr & 0xfffull);
+    if(phys_limit)
+        *phys_limit = (phys | 0xfffull) + 1;
+    return phys;
+}
+
+static int phys_copyout_cached(void* dst, uint64_t vaddr, uint64_t sz,
+                               uint64_t dmap, uint64_t pml,
+                               struct phys_walk_cache* cache)
 {
     char* p_dst = dst;
     uint64_t phys, phys_end;
     while(sz)
     {
-        phys = virt2phys(vaddr, &phys_end, dmap, pml);
+        phys = virt2phys_cached(vaddr, &phys_end, dmap, pml, cache);
         if(phys == UINT64_MAX)
             return -1;
         size_t chk = phys_end - phys;
+        if(chk > 4096)
+            chk = 4096;
         if(sz < chk)
             chk = sz;
         ssize_t copied = copyout(p_dst, dmap + phys, chk);
@@ -455,6 +538,12 @@ static int phys_copyout(void* dst, uint64_t vaddr, uint64_t sz,
         sz -= chk;
     }
     return 0;
+}
+
+static int phys_copyout(void* dst, uint64_t vaddr, uint64_t sz,
+                        uint64_t dmap, uint64_t pml)
+{
+    return phys_copyout_cached(dst, vaddr, sz, dmap, pml, 0);
 }
 
 uint64_t find_empty_pml4_index(int idx)
@@ -477,12 +566,32 @@ enum { UELF_SHARED_AREA_OFFSET = 0x1f0000 };
  * pages, so translating only its first byte and adding offsets can corrupt an
  * unrelated page. Map every backing page explicitly into each uelf CR3.
  */
+static void resolve_uelf_shared_area_phys(uint64_t phys_pages[SHARED_AREA_SIZE / 4096],
+                                          uint64_t kernel_address,
+                                          uint64_t user_address,
+                                          uint64_t uelf_virt_base,
+                                          uint64_t dmap,
+                                          uint64_t cr3)
+{
+    if((kernel_address & 4095) || (user_address & 4095)
+    || (SHARED_AREA_SIZE & 4095)
+    || user_address < uelf_virt_base
+    || user_address + SHARED_AREA_SIZE < user_address
+    || user_address + SHARED_AREA_SIZE > uelf_virt_base + 0x200000)
+        die();
+
+    for(uint64_t offset = 0; offset < SHARED_AREA_SIZE; offset += 4096)
+        phys_pages[offset / 4096] = virt2phys_or_die(kernel_address + offset, 0,
+                                                     dmap, cr3);
+}
+
 static void build_uelf_shared_area_mapping(uint64_t pml1[512],
                                            uint64_t kernel_address,
                                            uint64_t user_address,
                                            uint64_t uelf_virt_base,
                                            uint64_t dmap,
-                                           uint64_t cr3)
+                                           uint64_t cr3,
+                                           const uint64_t shared_area_phys[SHARED_AREA_SIZE / 4096])
 {
     if((kernel_address & 4095) || (user_address & 4095)
     || (SHARED_AREA_SIZE & 4095)
@@ -494,8 +603,9 @@ static void build_uelf_shared_area_mapping(uint64_t pml1[512],
     uint64_t pte = (user_address - uelf_virt_base) >> 12;
     for(uint64_t offset = 0; offset < SHARED_AREA_SIZE; offset += 4096)
     {
-        uint64_t phys = virt2phys_or_die(kernel_address + offset, 0,
-                                        dmap, cr3);
+        uint64_t phys = shared_area_phys
+                      ? shared_area_phys[offset / 4096]
+                      : virt2phys_or_die(kernel_address + offset, 0, dmap, cr3);
         pml1[pte + offset / 4096] = phys | 7;
     }
 }
@@ -504,7 +614,8 @@ void build_uelf_cr3(uint64_t uelf_cr3, void* uelf_base[2],
                     uint64_t uelf_virt_base, uint64_t dmap_virt_base,
                     uint64_t shared_area_kernel,
                     uint64_t shared_area_user,
-                    uint64_t dmap, uint64_t cr3)
+                    uint64_t dmap, uint64_t cr3,
+                    const uint64_t shared_area_phys[SHARED_AREA_SIZE / 4096])
 {
     enum
     {
@@ -551,7 +662,7 @@ void build_uelf_cr3(uint64_t uelf_cr3, void* uelf_base[2],
     build_uelf_pml1(page, user_start, user_end, dmap, cr3);
     build_uelf_shared_area_mapping(page, shared_area_kernel,
                                    shared_area_user, uelf_virt_base,
-                                   dmap, cr3);
+                                   dmap, cr3, shared_area_phys);
     copyin_page_or_die(pml1_virt, page);
 
     for(uint64_t i = 0; i < 512; i++)
@@ -1530,26 +1641,44 @@ static int scan_and_patch_sbl_deact_expired2(
     int pid, uint64_t shellcore_base, uint64_t text_end,
     uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
 {
-    const size_t CHUNK = 64 * 1024, CALL_LOOKBACK = 96;
+    enum {
+        CHUNK = 4 * 1024,
+        CALL_LOOKBACK = 96,
+        TAIL_KEEP = 128,
+        SIG_LEN = 6,
+    };
     if(text_end <= shellcore_base)
         return -1;
     size_t scan_size = text_end - shellcore_base;
     if(scan_size > 32 * 1024 * 1024)
         scan_size = 32 * 1024 * 1024;
-    unsigned char* buf = mmap(0, CHUNK,
+    unsigned char* buf = mmap(0, TAIL_KEEP + CHUNK,
                               PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANON, -1, 0);
     if (buf == MAP_FAILED) return -1;
+    struct phys_walk_cache* cache = mmap(0, sizeof(*cache),
+                                         PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct phys_walk_cache* active_cache = (cache == MAP_FAILED) ? 0 : cache;
+    if(active_cache)
+        active_cache->valid = 0;
 
     uint64_t target = 0;
+    size_t tail = 0;
     for (size_t off = 0; off < scan_size && !target; off += CHUNK) {
-        size_t length = scan_size - off;
-        if(length > CHUNK)
-            length = CHUNK;
-        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+        size_t primary = scan_size - off;
+        if(primary > CHUNK)
+            primary = CHUNK;
+        if(phys_copyout_cached(buf + tail, shellcore_base + off, primary,
+                               dmap, cr3, active_cache)) {
+            tail = 0;
             continue;
+        }
+        size_t total = tail + primary;
+        size_t base_off = off - tail;
+        size_t i_start = (tail >= SIG_LEN - 1) ? tail - (SIG_LEN - 1) : 0;
 
-        for (size_t i = 0; i + 5 < length; i++) {
+        for (size_t i = i_start; i + (SIG_LEN - 1) < total; i++) {
 
             if (buf[i] != 0x41 || buf[i+1] != 0xB8 || buf[i+2] != 0x0B ||
                 buf[i+3] != 0x00 || buf[i+4] != 0x94 || buf[i+5] != 0x80)
@@ -1564,7 +1693,7 @@ static int scan_and_patch_sbl_deact_expired2(
                        ((at + 4 <= i && buf[at + 2] == 0x74) ||
                         (at + 8 <= i && buf[at + 2] == 0x0F &&
                          buf[at + 3] == 0x84))) {
-                        target = shellcore_base + off + at;
+                        target = shellcore_base + base_off + at;
                         break;
                     }
                 }
@@ -1572,8 +1701,13 @@ static int scan_and_patch_sbl_deact_expired2(
             }
             if (target) break;
         }
+        if(target) break;
+        tail = total < TAIL_KEEP ? total : TAIL_KEEP;
+        memmove(buf, buf + total - tail, tail);
     }
-    munmap(buf, CHUNK);
+    if(active_cache)
+        munmap(active_cache, sizeof(*active_cache));
+    munmap(buf, TAIL_KEEP + CHUNK);
     if (!target) return 0;
 
     uint8_t cur[2];
@@ -1944,6 +2078,10 @@ if (fwver < 0x1400) {
     uint64_t kelf_bases[NCPUS];
     uint64_t kelf_entries[NCPUS];
     uint64_t uelf_cr3s[NCPUS];
+    uint64_t shared_area_phys[SHARED_AREA_SIZE / 4096];
+    resolve_uelf_shared_area_phys(shared_area_phys, shared_area_kernel,
+                                  shared_area_user, uelf_virt_base,
+                                  kernel_dmap, kernel_cr3);
     for(int cpu = 0; cpu < NCPUS; cpu++)
     {
         values[pcpu_idx] = PCPU(cpu, fwver);
@@ -1966,7 +2104,7 @@ if (fwver < 0x1400) {
         char* kelf = load_kelf(no_tf ? kek_notf : kek, symbols, values, base, &entry, 0);
         build_uelf_cr3(uelf_cr3, uelf_base, uelf_virt_base, dmem_virt_base,
                        shared_area_kernel, shared_area_user,
-                       kernel_dmap, kernel_cr3);
+                       kernel_dmap, kernel_cr3, shared_area_phys);
         uelf_bases[cpu] = (uintptr_t)uelf;
         kelf_bases[cpu] = (uint64_t)kelf;
         kelf_entries[cpu] = (uint64_t)entry;
