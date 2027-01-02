@@ -350,6 +350,11 @@ int main(void)
         return 1;
     }
 
+    klog_printf("kstuff-ng: main tid=%lu\n", (unsigned long)pthread_self());
+    klog_printf("kstuff-ng: starting shellui patch watcher\n");
+    int shellui_rv = start_shellui_patch_thread(fpkg_supported);
+    klog_printf("kstuff-ng: start_shellui_patch_thread -> %d\n", shellui_rv);
+
     if(args->payloadout && *args->payloadout == 0)
     {
         klog_printf("kstuff-ng: patching app db\n");
@@ -358,12 +363,6 @@ int main(void)
         klog_printf("kstuff-ng: patch_app_db -> %d\n", db_rv);
     }
 
-    klog_printf("kstuff-ng: main tid=%lu\n", (unsigned long)pthread_self());
-    klog_printf("kstuff-ng: starting shellui patch watcher\n");
-    int shellui_rv = start_shellui_patch_thread(fpkg_supported);
-    klog_printf("kstuff-ng: start_shellui_patch_thread -> %d\n", shellui_rv);
-
-    load_stamp("load complete");
     int fpkg_monitor_rv = 0;
     if(fpkg_supported)
     {
@@ -371,6 +370,8 @@ int main(void)
         fpkg_monitor_rv = fpkg_manager_start_power_monitor();
         klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
     }
+
+    load_stamp("load complete");
     /* Off the main thread so spun-down USB drives or large DLC sets cannot delay init. */
     if(fpkg_supported)
     {

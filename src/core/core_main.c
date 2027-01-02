@@ -45,13 +45,22 @@ void load_stamp(const char* phase)
 #endif
     static uint64_t first_ms, last_ms;
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return;
     uint64_t ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
-    if(!first_ms)
-        first_ms = last_ms = ms;
+    uint64_t first = __atomic_load_n(&first_ms, __ATOMIC_RELAXED);
+    if(!first && __atomic_compare_exchange_n(&first_ms, &first, ms, 0,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        first = ms;
+    uint64_t prev = __atomic_load_n(&last_ms, __ATOMIC_RELAXED);
+    while(ms > prev && !__atomic_compare_exchange_n(&last_ms, &prev, ms, 1,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    {
+    }
+    uint64_t total = ms >= first ? ms - first : 0;
+    uint64_t delta = (prev && ms >= prev) ? ms - prev : 0;
     LOAD_LOG("kstuff-ng: LOAD t=%lums (+%lums) %s\n",
-             (unsigned long)(ms - first_ms), (unsigned long)(ms - last_ms), phase);
-    last_ms = ms;
+             (unsigned long)total, (unsigned long)delta, phase);
 }
 
 extern uint64_t kdata_base;
