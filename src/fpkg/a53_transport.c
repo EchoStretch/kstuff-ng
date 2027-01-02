@@ -2842,7 +2842,7 @@ int a53_transport_alias_dma_write_1423(uint32_t offset, const void *src,
  * worker_nonce and a result marker. One copyout reads the full 0x68-byte
  * reply envelope coherently on each poll. */
 static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
-                                 uint64_t worker_nonce) {
+                                 uint64_t worker_nonce, int race_reply) {
     enum { INVALID_WORKER_IDLE_MS = 500 };
     const uint64_t start_ms = alias_1423_now_ms();
     const int have_clock = start_ms != 0;
@@ -2889,6 +2889,9 @@ static int alias_1423_wait_reply(uint64_t reply, uint32_t min_text,
                     bad_idle_active = 0;
                     bad_worker_idle = 0;
                 }
+            } else if (race_reply) {
+                if (packet_size > ALIAS_1423_EMPTY_REPLY_SIZE)
+                    return 0;
             } else if (text_size >= min_text &&
                        packet_size == ALIAS_1423_EMPTY_REPLY_SIZE +
                                           round_up_8(text_size)) {
@@ -2965,7 +2968,7 @@ static int a53_transport_alias_send_1423(const void *request,
         goto out;
     if (polled_text || worker_nonce) {
         result = alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF,
-                                       polled_text, worker_nonce);
+                                       polled_text, worker_nonce, 0);
         if (result != 0) {
             klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled %s reply missing\n",
                         worker_nonce ? "worker" : "read");
@@ -3033,7 +3036,7 @@ static int a53_transport_alias_send_1423(const void *request,
          * layout, keep bit 0x10 clear and fall back to the original event. */
         if (use_polled) {
             result = reply_complete ? 0 :
-                alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF, 1U, 0);
+                alias_1423_wait_reply(buffer + ALIAS_1423_RESP_OFF, 1U, 0, 1);
             if (result != 0) {
                 klog_printf("kstuff-ng: fpkg: [!] alias-1423 polled race reply missing\n");
                 goto out;
@@ -3178,7 +3181,7 @@ int a53_transport_alias_race_1423_ex(uint64_t target_va, uint32_t command_no,
     cmd2->common.command_no = command_no;
     result = a53_transport_alias_send_1423(
         request, sizeof(request), 0x4044U,
-        (uint32_t)(target_va - 0x78004040ULL), 8000U, last, 0, 0);
+        (uint32_t)(target_va - 0x78004040ULL), A53_ALIAS_RACE_LIMIT_MS, last, 0, 0);
     load_stamp("a53 alias race finished");
 restore:
     if (msgbuf_mdsr_restore(&state) != 0) {
